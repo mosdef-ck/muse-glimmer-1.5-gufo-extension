@@ -30,7 +30,7 @@ The manifest (`extension.json`) also declares built-in `gufo model install` prof
 ### Install directly from GitHub
 
 ```sh
-gufo extension install https://github.com/mosdef-ck/muse-glimmer-1.5-gufo-extension.git
+gufo extension install https://github.com/mosdef-ck/muse-glimmer-1.5-gufo-extension.git@v0.7.0
 ```
 
 Verify the installed extension and providers:
