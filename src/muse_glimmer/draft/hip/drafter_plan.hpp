@@ -19,7 +19,9 @@ inline constexpr std::size_t kBlockRows = 16;
 
 struct MemoryPlan {
   std::uint64_t weights = 0;       // every tensor as stored in the file
-  std::uint64_t kv_cache = 0;      // K and V of every layer, context + block
+  std::uint64_t kv_cache = 0;      // K and V of every layer: a ring of
+                                   // SwaRingCapacity positions when the
+                                   // config slides, else context + block
   std::uint64_t rope_tables = 0;   // FP32 cos and sin, context + block rows
   std::uint64_t activations = 0;   // one context chunk and one block pass
   std::uint64_t per_position = 0;  // K/V bytes per context position

@@ -56,7 +56,7 @@ enum class DraftEmbedding : std::uint8_t {
 
 struct HipDrafterOptions {
   // Context positions the drafter's K/V holds: the target's context
-  // (1..32768). 0 means 8192.
+  // (1..1048576). 0 means 8192.
   std::size_t context = 8192;
   // FP32 keys and values instead of binary16 (the tiny-model test against the
   // FP32 CPU reference runs both).
@@ -71,6 +71,19 @@ struct HipDrafterOptions {
   bool narrow_rows = gguf_plan::kNarrowRowsDefault;
   // Disable for replay against the original host tap path (tests).
   bool device_taps = true;
+  // Phase 4: W4A8 dynamic INT8 activations on the drafter's own Q4_K
+  // projections. The provider mirrors the target engine's option here when
+  // the drafter is created (the engine's W4A8 choice is fixed before the
+  // drafter exists); active only with the drafter's own verified uniform
+  // Q4_K groups. Every matrix the W4A8 kernels accept is repacked in place
+  // and marked; everything else keeps the KQuantMatmul route.
+  bool w4a8 = false;
+  // Phase 7: enable W4A8 on the drafter whenever its own scan verifies
+  // uniform Q4_K groups, independently of the mirrored engine option -- a
+  // mixed Q4_K_M target (Uncensored) leaves the engine's w4a8 false, yet
+  // the drafter's groups may still verify uniform. Set false (with the
+  // mirror off) to force the KQuantMatmul route on every drafter.
+  bool w4a8_auto = true;
   // Stage times of drafted rounds (tests; the provider never sets it): the
   // block pass and the context appends, while profile->active().
   RoundProfile* profile = nullptr;

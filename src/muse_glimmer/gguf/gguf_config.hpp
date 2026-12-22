@@ -26,6 +26,9 @@ inline constexpr std::string_view kGgufArchitecture = "muse-glimmer";
 // matrix is one of the four block formats; vectors (norm weights) are F32.
 enum class QuantType : std::uint32_t {
   kF32 = 0,
+  // The DFlash-2 Q4_0 drafter graph stores its 49 matrices this way; the
+  // target models never do (gguf/hip/gguf_ops.hip refuses it there).
+  kQ4_0 = 2,
   kQ8_0 = 8,
   kQ4_K = 12,
   kQ5_K = 13,

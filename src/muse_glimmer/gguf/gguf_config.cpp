@@ -273,6 +273,8 @@ std::string_view QuantTypeName(QuantType type) {
   switch (type) {
     case QuantType::kF32:
       return "F32";
+    case QuantType::kQ4_0:
+      return "Q4_0";
     case QuantType::kQ8_0:
       return "Q8_0";
     case QuantType::kQ4_K:
@@ -288,6 +290,7 @@ std::string_view QuantTypeName(QuantType type) {
 bool IsAcceptedType(std::uint32_t ggml_type) {
   switch (static_cast<QuantType>(ggml_type)) {
     case QuantType::kF32:
+    case QuantType::kQ4_0:
     case QuantType::kQ8_0:
     case QuantType::kQ4_K:
     case QuantType::kQ5_K:
@@ -305,6 +308,7 @@ std::size_t BlockElements(QuantType type) {
   switch (type) {
     case QuantType::kF32:
       return 1;
+    case QuantType::kQ4_0:
     case QuantType::kQ8_0:
       return 32;
     case QuantType::kQ4_K:
@@ -319,6 +323,10 @@ std::size_t BlockBytes(QuantType type) {
   switch (type) {
     case QuantType::kF32:
       return 4;
+    case QuantType::kQ4_0:
+      // sizeof(__half) + 16 packed nibbles: the binary16 scale and the
+      // sixteen bytes holding two four-bit codes each.
+      return 18;
     case QuantType::kQ8_0:
       return 34;
     case QuantType::kQ4_K:
@@ -354,7 +362,7 @@ GgufTextConfig ParseGgufConfig(const GgufReader& reader) {
                              reader.GetSize()));
   for (const auto& key : walker.Keys()) {
     if (StartsWith(key, "general.") || StartsWith(key, "tokenizer.") ||
-        StartsWith(key, "quantize."))
+        StartsWith(key, "quantize.") || StartsWith(key, "atomic."))
       continue;
     if (StartsWith(key, std::string(kGgufArchitecture) + ".")) {
       const auto rest =

@@ -494,7 +494,8 @@ void TestDflash2Ops() {
   Expect(ids[0] == int(vocab - 1) && ids[1] == 2048, "DFlash-2 selector path");
   draft_ops::Select(floats(scores), floats(projected), prev.data(), next.data(),
                     7, 2, static_cast<int*>(scratch.data()),
-                    static_cast<int*>(result.data()), nullptr, false, true);
+                    static_cast<int*>(result.data()), nullptr,
+                    draft_ops::CodebookType::kBf16, true);
   Check(hipMemcpy(ids, result.data(), sizeof(ids), hipMemcpyDeviceToHost),
         "read DFlash-2 conditional probabilities");
   // Row one has winning score 17 against 16..2. Row two is 3 against
@@ -532,7 +533,8 @@ void TestDflash2Ops() {
   set_q8(qnext, 2048, rank - 1, 2);
   draft_ops::Select(floats(scores), floats(projected), qprev.data(),
                     qnext.data(), 7, 2, static_cast<int*>(scratch.data()),
-                    static_cast<int*>(result.data()), nullptr, true);
+                    static_cast<int*>(result.data()), nullptr,
+                    draft_ops::CodebookType::kQ8_0);
   Check(hipMemcpy(ids, result.data(), sizeof(ids), hipMemcpyDeviceToHost),
         "read Q8_0 DFlash-2 selection");
   Expect(ids[0] == int(vocab - 1) && ids[1] == 2048, "Q8_0 selector path");
@@ -540,7 +542,8 @@ void TestDflash2Ops() {
            draft_ops::Select(
                floats(scores), floats(projected), qprev.data(), qnext.data(), 7,
                2, static_cast<int*>(scratch.data()),
-               static_cast<int*>(result.data()), nullptr, true, true);
+               static_cast<int*>(result.data()), nullptr,
+               draft_ops::CodebookType::kQ8_0, true);
          }),
          "DFlash-2 confidence requires BF16 codebooks");
   // Invalid even if only a losing candidate has a nonfinite score. The
@@ -556,7 +559,8 @@ void TestDflash2Ops() {
   Expect(ids[0] == -1 && ids[1] == 2, "DFlash-2 rejects a nonfinite score");
   draft_ops::Select(floats(scores), floats(projected), prev.data(), next.data(),
                     7, 2, static_cast<int*>(scratch.data()),
-                    static_cast<int*>(result.data()), nullptr, false, true);
+                    static_cast<int*>(result.data()), nullptr,
+                    draft_ops::CodebookType::kBf16, true);
   Check(hipMemcpy(ids, result.data(), sizeof(ids), hipMemcpyDeviceToHost),
         "read DFlash-2 invalid confidence");
   Expect(ids[0] == -1 && ids[1] >= 0,

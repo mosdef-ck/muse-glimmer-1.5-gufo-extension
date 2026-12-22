@@ -3,8 +3,9 @@
 //
 // Per prefill chunk (up to 1,024 rows), each packed projection matrix is
 // dequantized once into a BF16 scratch the size of the largest matrix
-// (DequantToBf16: one launch per matrix, the vendored block decode, round to
-// nearest even), the chunk's FP32 input rows are rounded to BF16, and the
+// (DequantToBf16: one launch per matrix, the vendored block decode -- or the
+// W4A8 tile decode of w4a8.hip for a W4A8-repacked matrix, Phase B -- round
+// to nearest even), the chunk's FP32 input rows are rounded to BF16, and the
 // product runs through this repository's hipBLASLt route (native::Blas, the
 // 0.1.0 BF16 engine's) with FP32 accumulation and, where the device offers
 // it, FP32 output; otherwise BF16 output widened to FP32. Everything else of
@@ -33,10 +34,17 @@ namespace muse_glimmer::prefill_fast {
 
 // out [m][k] BF16 = the stored matrix (m rows of k values, `row_bytes` per
 // stored row; a block format or F32) dequantized and rounded to BF16, nearest
-// even (prefill_fast_decode.hpp DecodeSixteenBf16). One launch.
-void DequantToBf16(QuantType type, const void* matrix, std::size_t m,
-                   std::size_t k, std::size_t row_bytes, void* out,
-                   hipStream_t stream);
+// even (prefill_fast_decode.hpp DecodeSixteenBf16). One launch. `layout`
+// selects the stored form: the canonical blocks, or GgufLayout::kW4A8, whose
+// tiles (w4a8.hip: [group][slice][channel] packets of sixteen bytes,
+// [group][channel] float2 scale/min factors) hold the same Q4_K values as
+// scale * q - min and dequantize through DequantW4A8ToBf16Kernel.
+// GgufLayout::kW4A8Mixed and kCoalescedQ4K (Phase 9 and 9B) carry the same
+// tile with the verbatim 16-byte Q4_K header per (group, channel) and
+// dequantize through DequantW4A8MixedToBf16Kernel.
+void DequantToBf16(QuantType type, GgufLayout layout, const void* matrix,
+                   std::size_t m, std::size_t k, std::size_t row_bytes,
+                   void* out, hipStream_t stream);
 
 // out[i] = BF16(in[i]), nearest even, for `count` values.
 void ActivationsToBf16(const float* in, void* out, std::size_t count,

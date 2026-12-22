@@ -467,12 +467,18 @@ void TestRecipientPrefix() {
 }
 
 void TestOptions() {
+  static_assert(kBF16MaxContext == 32768,
+                "the BF16 ceiling mirrors hip/upload_plan.hpp kMaxContext");
+  static_assert(kMaxContext == 1048576, "the GGUF ceiling is the native 1M");
   Require(ResolveContext(std::nullopt, 0) == 8192, "default context 8192");
   Require(ResolveContext(std::nullopt, 4096) == 4096, "host context request");
   Require(ResolveContext(16384, 4096) == 16384, "--muse-ctx wins");
-  Require(ResolveContext(32768, 0) == 32768, "maximum context is accepted");
-  for (const std::int64_t bad : {std::int64_t{0}, std::int64_t{-1},
-                                 std::int64_t{32769}, std::int64_t{131072}}) {
+  Require(ResolveContext(32768, 0) == 32768, "the BF16 ceiling is accepted");
+  Require(ResolveContext(1048576, 0) == 1048576,
+          "the native 1M context is accepted");
+  for (const std::int64_t bad :
+       {std::int64_t{0}, std::int64_t{-1}, std::int64_t{1048577},
+        std::int64_t{2097152}}) {
     bool refused = false;
     try {
       ResolveContext(bad, 0);
@@ -484,7 +490,7 @@ void TestOptions() {
   }
   bool host_refused = false;
   try {
-    ResolveContext(std::nullopt, 131072);
+    ResolveContext(std::nullopt, 2097152);
   } catch (const std::invalid_argument&) {
     host_refused = true;
   }

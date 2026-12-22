@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "muse_glimmer/gguf/draft_options.hpp"
+#include "muse_glimmer/gguf/gguf_plan.hpp"
 
 namespace muse_glimmer::gguf {
 namespace s = gufo::sampling;
@@ -79,7 +80,8 @@ StepOutput SpecDecoder::Step(std::size_t max_tokens, s::SamplerState& sampler,
       }
       throw ContextLimitError(
           "Muse-Glimmer context of " + std::to_string(limit) +
-          " tokens is full (raise --muse-ctx, at most 32768)");
+          " tokens is full (raise --muse-ctx, at most " +
+          std::to_string(gguf_plan::kMaxContext) + ")");
     }
     std::size_t n = 0;
     if (drafter_ && config_.draft_max > 0)

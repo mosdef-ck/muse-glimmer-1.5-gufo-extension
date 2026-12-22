@@ -65,8 +65,32 @@ MemoryPlan PlanMemory(const GgufTextConfig& c, std::uint64_t weight_bytes,
     if (kv_fp32)
       throw std::invalid_argument("Q4 global KV requires binary16 local KV");
   }
-  plan.kv_cache = q4_kv ? kMixedKvBytesPerToken * context
-                        : 2ULL * c.layers * context * c.kv_width() * kv_element;
+  // The sliding layers keep a ring of SwaRingCapacity positions (the engine
+  // wraps positions into it); the global layers keep the whole context. With
+  // q4_kv the global layers' rows are the packed Q4 ones and the sliding
+  // layers binary16.
+  std::uint64_t global_positions = 0;
+  std::uint64_t ring_positions = 0;
+  std::size_t global_layers = 0;
+  for (std::size_t l = 0; l < c.layers; ++l) {
+    if (l < c.sliding.size() && c.sliding[l])
+      ring_positions += SwaRingCapacity(context, c.window);
+    else {
+      global_positions += context;
+      ++global_layers;
+    }
+  }
+  plan.kv_cache = q4_kv
+                      ? 2ULL * (global_positions * kGlobalKvRowBytes +
+                                ring_positions * c.kv_width() * kv_element)
+                      : 2ULL * (global_positions + ring_positions) *
+                            c.kv_width() * kv_element;
+  if (q4_kv)
+    // Phase 5: the exact per-block key bounds of every global layer --
+    // GlobalBlockCount(context) * kGlobalBlockBoundBytes bytes each, about
+    // 218 MB over the 13 layers at the 1M context.
+    plan.kv_cache +=
+        global_layers * GlobalBlockCount(context) * kGlobalBlockBoundBytes;
   plan.rope_tables = 2ULL * context * (c.head_dim / 2) * f;
   const std::uint64_t r = kChunkRows;
   // x, norm, branch (hidden); q, gate, attention (q width); k, v (kv
@@ -165,12 +189,16 @@ void RopeTables(float base, std::size_t dim, std::size_t positions,
   const auto half = dim / 2;
   cosines.assign(positions * half, 0.0F);
   sines.assign(positions * half, 0.0F);
-  const float theta_scale = std::pow(base, -2.0F / static_cast<float>(dim));
+  // The angle is computed in double: at positions near the 1048576 maximum an
+  // FP32 theta has an ULP above 0.03, and the per-pair recurrence would smear
+  // the angle. Only the stored cos and sin are rounded to FP32.
+  const double theta_scale =
+      std::pow(static_cast<double>(base), -2.0 / static_cast<double>(dim));
   for (std::size_t p = 0; p < positions; ++p) {
-    float theta = static_cast<float>(p);
+    double theta = static_cast<double>(p);
     for (std::size_t i = 0; i < half; ++i) {
-      cosines[p * half + i] = std::cos(theta);
-      sines[p * half + i] = std::sin(theta);
+      cosines[p * half + i] = static_cast<float>(std::cos(theta));
+      sines[p * half + i] = static_cast<float>(std::sin(theta));
       theta *= theta_scale;
     }
   }

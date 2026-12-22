@@ -467,6 +467,8 @@ int Main(int argc, char** argv) {
   draft_options.context = engine->ContextLimit();
   draft_options.kv_fp32 = args.kv_fp32;
   draft_options.device_taps = !args.host_taps;
+  // Phase 4: the drafter mirrors the target's W4A8 choice.
+  draft_options.w4a8 = args.w4a8;
   draft_options.embedding = args.embedding;
   draft_options.log = Log;
   draft_options.profile = profiled;

@@ -3,6 +3,7 @@
 // muse_glimmer.gguf_files.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -33,8 +34,34 @@ inline constexpr std::size_t kGlobalKvRowBytes = 2 * 128 / 32 * kKvGroupBytes;
 inline constexpr std::size_t kMixedKvBytesPerToken =
     2 * (13 * kGlobalKvRowBytes + 39 * 2 * 128 * sizeof(std::uint16_t));
 
+// Phase 5 (exact-upper-bound block-sparse attention): the 13 NoPE global Q4
+// KV layers keep, per block of kGlobalBlockTokens (= kAttentionTile, 64)
+// keys, the exact per-dimension minimum and maximum of their keys:
+// 2 KV heads * 128 dims * 2 bounds * sizeof(binary16) = 1024 bytes per
+// block (~16 MB per layer at the 1M context, ~218 MB over all 13). Long-
+// context decode (rows <= 5 at start >= 4096) scores every middle block
+// with scale * sum_d max(q[d] * k_min[d], q[d] * k_max[d]) -- an upper
+// bound of every q.k dot the block holds -- and attends the sink blocks
+// {0, 1}, the 16 tail blocks and the top-32 middle blocks only.
+// PlanMemory counts the bounds into kv_cache when q4_kv is set (about
+// 218 MB over the 13 layers at the 1M context); the engine allocates
+// them next to the caches.
+inline constexpr std::size_t kGlobalBlockTokens = 64;
+inline constexpr std::size_t kGlobalBlockBoundBytes =
+    2 * 128 * 2 * sizeof(std::uint16_t);
+static_assert(kGlobalBlockTokens == kAttentionTile);
+static_assert(kGlobalBlockBoundBytes == 1024);
+
+// The number of kGlobalBlockTokens-sized blocks `context` positions span.
+inline constexpr std::size_t GlobalBlockCount(std::size_t context) {
+  return (context + kGlobalBlockTokens - 1) / kGlobalBlockTokens;
+}
+
 inline constexpr std::size_t kDefaultContext = 8192;
-inline constexpr std::size_t kMaxContext = 32768;
+// The native 1M context of the 1.5 GGUF target (1,048,576 positions) and of
+// its DFlash-2 drafter. The BF16 safetensors engine keeps its own smaller
+// ceiling (hip/upload_plan.hpp kMaxContext, 32768).
+inline constexpr std::size_t kMaxContext = 1048576;
 
 // Fast prefill (PrefillRoute::kFast, docs/MODEL-CONTRACTS.md "Fast
 // prefill"): appends of at least kFastMinRows rows are cut into chunks of up
@@ -111,6 +138,25 @@ constexpr std::size_t FirstKey(std::size_t position, std::size_t window) {
   return window && position + 1 > window ? position + 1 - window : 0;
 }
 
+// Sliding-window ring buffer: the 39 sliding layers keep only a ring of
+// their window plus kSwaRingSlack positions, rounded up to whole attention
+// tiles so a tile of 64 keys never wraps mid-tile, and never more positions
+// than the context. A query at position p reads the keys
+// FirstKey(p, window)..p (at most `window` of them), and the slack keeps
+// those slots ahead of the next overwrite. Global layers (window 0) keep the
+// whole context.
+inline constexpr std::size_t kSwaRingSlack = 64;
+
+inline constexpr std::size_t SwaRingCapacity(std::size_t context,
+                                             std::size_t window) {
+  if (!window)
+    return context;
+  const std::size_t cap =
+      ((window + kSwaRingSlack + kAttentionTile - 1) / kAttentionTile) *
+      kAttentionTile;
+  return std::min(context, cap);
+}
+
 struct MemoryPlan {
   std::uint64_t weights = 0;
   std::uint64_t kv_cache = 0;      // keys and values, every layer
@@ -159,11 +205,13 @@ FastPrefillPlan PlanFastPrefill(const GgufTextConfig& config,
                                 std::size_t chunk_rows);
 std::string DescribeFastPrefill(const FastPrefillPlan& plan);
 
-// FP32 RoPE tables as llama.cpp's CPU backend builds them (ggml-cpu ops.cpp
+// FP32 RoPE tables in the shape of llama.cpp's CPU backend (ggml-cpu ops.cpp
 // ggml_rope_cache_init with ext_factor 0, freq_scale 1, attention factor 1):
-// theta_scale = powf(base, -2/dim); theta starts at the position and is
-// multiplied by theta_scale once per pair; cos and sin of it in FP32. Row p
-// holds dim/2 values for position p.
+// theta_scale = pow(base, -2/dim); theta starts at the position and is
+// multiplied by theta_scale once per pair. The angle is carried in double and
+// only the stored cos and sin are FP32: near the 1048576 maximum an FP32 theta
+// has an ULP above 0.03, which would smear the angle through the recurrence.
+// Row p holds dim/2 values for position p.
 void RopeTables(float base, std::size_t dim, std::size_t positions,
                 std::vector<float>& cosines, std::vector<float>& sines);
 

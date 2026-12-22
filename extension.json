@@ -499,7 +499,7 @@
         "muse_legacy",
         "muse_legacy_gguf"
       ],
-      "help": "Context tokens for Muse-Glimmer-30B (default: 8192, maximum: 32768). The default target key and value cache takes 52 KiB per token"
+      "help": "Context tokens for Muse-Glimmer-30B (default: 8192, maximum: 1048576, the native 1M context; the BF16 safetensors engine caps at 32768). The default target key and value cache takes 52 KiB per token"
     },
     {
       "name": "--muse-lens",
@@ -582,6 +582,13 @@
       "commands": ["serve", "prompt", "chat", "bench"],
       "providers": ["muse_legacy_gguf"],
       "help": "Experimental per-token INT8 activations on the 1.5 INT4 Q4_K target only. Changes model arithmetic. Off by default."
+    },
+    {
+      "name": "--muse-prefill",
+      "type": "string",
+      "commands": ["serve", "prompt", "chat", "bench"],
+      "providers": ["muse_legacy_gguf"],
+      "help": "How the quantized engine reads a prompt: exact (every row through the K-quant kernels) or fast (appends of at least 96 rows dequantized to BF16 per chunk and multiplied by hipBLASLt). Default: fast. The fast route changes prefill bits, not decode bits"
     },
     {
       "name": "--muse-draft-adaptive",

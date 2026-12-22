@@ -31,13 +31,14 @@ void CheckLaunch(const char* what) {
 }
 
 __global__ void RopeNeoxKernel(float* values, std::size_t dim,
-                               std::size_t row_stride, std::size_t start,
+                               std::size_t row_stride,
+                               const std::size_t* d_start, std::size_t start,
                                const float* cosines, const float* sines) {
   const std::size_t r = blockIdx.x;
   const std::size_t h = blockIdx.y;
   const std::size_t half = dim / 2;
   float* x = values + r * row_stride + h * dim;
-  const std::size_t position = start + r;
+  const std::size_t position = (d_start ? *d_start : start) + r;
   for (std::size_t i = threadIdx.x; i < half; i += blockDim.x) {
     const float c = cosines[position * half + i];
     const float s = sines[position * half + i];
@@ -56,6 +57,13 @@ __device__ float CacheValue(const void* cache, std::size_t index) {
     return __half2float(static_cast<const __half*>(cache)[index]);
 }
 
+// The ring slot of a position: p % kv_capacity when the cache is a ring
+// (kv_capacity > 0), the position itself in the linear layout.
+__device__ __forceinline__ std::size_t RingSlot(std::size_t kv_capacity,
+                                                std::size_t position) {
+  return kv_capacity ? position % kv_capacity : position;
+}
+
 constexpr std::size_t kTile = gguf_plan::kAttentionTile;
 
 // One work-group per (row, query head); blockDim.x == dim (64..256).
@@ -65,7 +73,7 @@ __global__ void BlockAttentionKernel(const float* q, const void* k_cache,
                                      std::size_t start, std::size_t last_key,
                                      std::size_t q_heads, std::size_t kv_heads,
                                      std::size_t dim, std::size_t window,
-                                     float scale) {
+                                     float scale, std::size_t kv_capacity) {
   extern __shared__ float lds[];
   const std::size_t stride = dim + 1;            // padded key rows
   float* qs = lds;                               // [dim]
@@ -90,8 +98,9 @@ __global__ void BlockAttentionKernel(const float* q, const void* k_cache,
     for (std::size_t f = t; f < n * dim; f += dim) {
       const std::size_t key = f / dim;
       const std::size_t d = f % dim;
+      const std::size_t slot = RingSlot(kv_capacity, tile + key);
       keys[key * stride + d] =
-          CacheValue<Fp32>(k_cache, (tile + key) * width + kv * dim + d);
+          CacheValue<Fp32>(k_cache, slot * width + kv * dim + d);
     }
     __syncthreads();
     float s = -INFINITY;
@@ -127,9 +136,11 @@ __global__ void BlockAttentionKernel(const float* q, const void* k_cache,
     const float alpha = expf(m - m_new);
     l = l * alpha + tile_sum;
     float weighted = 0.0F;
-    for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t slot = RingSlot(kv_capacity, tile + i);
       weighted += probabilities[i] *
-                  CacheValue<Fp32>(v_cache, (tile + i) * width + kv * dim + t);
+                  CacheValue<Fp32>(v_cache, slot * width + kv * dim + t);
+    }
     acc = acc * alpha + weighted;
     m = m_new;
     __syncthreads();
@@ -274,13 +285,27 @@ __global__ void TopKernel(const float* logits, const int* ids, int* result) {
   }
 }
 
-// In Q8_0 each lane addresses one signed code and shares a scale with its
-// wave. Read only the selected rows, keeping both codebooks compressed.
-template<bool Q8>
+// In Q8_0 and Q4_0 each lane addresses one signed code and shares a scale
+// with its wave. Read only the selected rows, keeping both codebooks
+// compressed. A Q4_0 block is 18 bytes -- a binary16 scale then sixteen
+// packed nibbles: the low nibble of qs[j] is code j, the high nibble is
+// code j + 16, and each code is offset by -8 and scaled by the block's
+// binary16 (the same decode gguf_ops::Q4_0MatmulKernel runs).
+template<CodebookType Book>
 __device__ float ReadCode(const void* data, unsigned i) {
-  if constexpr (Q8) {
+  if constexpr (Book == CodebookType::kQ8_0) {
     const auto& b = static_cast<const gufo_kernels::Q8_0Block*>(data)[i / 32];
     return gufo_kernels::KqHalfToFloat(b.d) * static_cast<float>(b.qs[i % 32]);
+  } else if constexpr (Book == CodebookType::kQ4_0) {
+    const auto* base = static_cast<const unsigned char*>(data) +
+                       static_cast<std::size_t>(i / 32) * 18U;
+    __half scale;
+    __builtin_memcpy(&scale, base, sizeof(scale));
+    const unsigned j = i % 32U;
+    const unsigned char byte = base[2U + (j & 15U)];
+    const unsigned nibble = j < 16U ? (byte & 0x0FU) : (byte >> 4U);
+    return (static_cast<float>(static_cast<int>(nibble) - 8)) *
+           __half2float(scale);
   }
   return ReadBf16(static_cast<const Bf16*>(data)[i]);
 }
@@ -288,7 +313,7 @@ __device__ float ReadCode(const void* data, unsigned i) {
 // Greedy walk: only the selected predecessor contributes to the next row.
 // One wave per candidate computes its rank-256 interaction with the
 // predecessor and the projected hidden state, then adds the raw head score.
-template<bool Q8, bool Confidence = false>
+template<CodebookType Book, bool Confidence = false>
 __global__ void SelectKernel(const float* logits, const int* candidates,
                              const float* gate, const void* prev,
                              const void* next, int anchor, unsigned rows,
@@ -305,9 +330,9 @@ __global__ void SelectKernel(const float* logits, const int* candidates,
     const int id = candidates[r * C::kTopK + k];
     float sum = 0;
     for (unsigned j = lane; j < C::kRank; j += kWave)
-      sum += (ReadCode<Q8>(prev, predecessor * C::kRank + j) *
+      sum += (ReadCode<Book>(prev, predecessor * C::kRank + j) *
               gate[r * C::kRank + j]) *
-             ReadCode<Q8>(next, id * C::kRank + j);
+             ReadCode<Book>(next, id * C::kRank + j);
     const float dot = WaveSum(sum);
     if (lane == 0)
       scores[k] = {logits[r * C::kVocab + id] + dot, id};
@@ -371,9 +396,9 @@ void DynamicConv(const float* x, const float* base, const float* coeff,
 
 void Select(const float* logits, const float* gate, const void* prev,
             const void* next, int anchor, unsigned rows, int* scratch,
-            int* result, hipStream_t stream, bool q8_codebooks,
+            int* result, hipStream_t stream, CodebookType codebooks,
             bool confidence) {
-  if (q8_codebooks && confidence)
+  if (codebooks != CodebookType::kBf16 && confidence)
     throw std::invalid_argument("DFlash-2 confidence requires BF16 codebooks");
   int* candidates = scratch + rows * kTiles * C::kTopK;
   TopKernel<<<dim3(kTiles, rows), kThreads, 0, stream>>>(logits, nullptr,
@@ -382,15 +407,26 @@ void Select(const float* logits, const float* gate, const void* prev,
   TopKernel<<<dim3(1, rows), kThreads, 0, stream>>>(logits, scratch,
                                                     candidates);
   CheckLaunch("DFlash-2 row top-k");
-  if (q8_codebooks)
-    SelectKernel<true><<<1, kWave * C::kTopK, 0, stream>>>(
-        logits, candidates, gate, prev, next, anchor, rows, result);
-  else if (confidence)
-    SelectKernel<false, true><<<1, kWave * C::kTopK, 0, stream>>>(
-        logits, candidates, gate, prev, next, anchor, rows, result);
-  else
-    SelectKernel<false><<<1, kWave * C::kTopK, 0, stream>>>(
-        logits, candidates, gate, prev, next, anchor, rows, result);
+  switch (codebooks) {
+    case CodebookType::kQ8_0:
+      SelectKernel<CodebookType::kQ8_0><<<1, kWave * C::kTopK, 0, stream>>>(
+          logits, candidates, gate, prev, next, anchor, rows, result);
+      break;
+    case CodebookType::kQ4_0:
+      SelectKernel<CodebookType::kQ4_0><<<1, kWave * C::kTopK, 0, stream>>>(
+          logits, candidates, gate, prev, next, anchor, rows, result);
+      break;
+    case CodebookType::kBf16:
+      if (confidence)
+        SelectKernel<CodebookType::kBf16, true>
+            <<<1, kWave * C::kTopK, 0, stream>>>(logits, candidates, gate, prev,
+                                                 next, anchor, rows, result);
+      else
+        SelectKernel<CodebookType::kBf16>
+            <<<1, kWave * C::kTopK, 0, stream>>>(logits, candidates, gate, prev,
+                                                 next, anchor, rows, result);
+      break;
+  }
   CheckLaunch("DFlash-2 selector");
 }
 
@@ -403,9 +439,28 @@ void RopeNeox(float* values, std::size_t rows, std::size_t heads,
     throw std::invalid_argument("Muse-Glimmer DFlash RoPE: odd head size");
   RopeNeoxKernel<<<dim3(static_cast<unsigned>(rows),
                         static_cast<unsigned>(heads)),
-                   64, 0, stream>>>(values, dim, row_stride, start, cosines,
-                                    sines);
+                   64, 0, stream>>>(values, dim, row_stride, nullptr,
+                                    start, cosines, sines);
   CheckLaunch("rope");
+}
+
+// Phase 13B-1: the same rotation with the first position read from
+// `d_start` (a device size_t) inside the kernel.
+void RopeNeoxFromPtr(float* values, std::size_t rows, std::size_t heads,
+                     std::size_t dim, std::size_t row_stride,
+                     const std::size_t* d_start, const float* cosines,
+                     const float* sines, hipStream_t stream) {
+  if (!rows || !heads)
+    return;
+  if (dim % 2)
+    throw std::invalid_argument("Muse-Glimmer DFlash RoPE: odd head size");
+  if (!d_start)
+    throw std::invalid_argument("Muse-Glimmer DFlash RoPE: device start");
+  RopeNeoxKernel<<<dim3(static_cast<unsigned>(rows),
+                        static_cast<unsigned>(heads)),
+                   64, 0, stream>>>(values, dim, row_stride, d_start, 0,
+                                    cosines, sines);
+  CheckLaunch("rope from device start");
 }
 
 void BlockAttention(const float* q, const void* k_cache, const void* v_cache,
@@ -413,7 +468,7 @@ void BlockAttention(const float* q, const void* k_cache, const void* v_cache,
                     std::size_t last_key, std::size_t q_heads,
                     std::size_t kv_heads, std::size_t dim, std::size_t window,
                     float scale, bool fp32, hipStream_t stream,
-                    bool force_generic) {
+                    bool force_generic, std::size_t kv_capacity) {
   if (!rows)
     return;
   if (dim < kTile || dim > 256 || dim % 32 || !kv_heads || q_heads % kv_heads)
@@ -428,7 +483,7 @@ void BlockAttention(const float* q, const void* k_cache, const void* v_cache,
         "Muse-Glimmer DFlash attention: block longer than the window");
   if (!force_generic && !fp32 && dim == 128 && q_heads == 32 && kv_heads == 8 &&
       gguf_ops::TryAttention128(q, k_cache, v_cache, out, rows, start, window,
-                                scale, stream, last_key))
+                                scale, stream, last_key, kv_capacity))
     return;
   const std::size_t shared =
       (dim + kTile * (dim + 1) + 2 * kTile) * sizeof(float);
@@ -436,11 +491,11 @@ void BlockAttention(const float* q, const void* k_cache, const void* v_cache,
   if (fp32)
     BlockAttentionKernel<true><<<grid, dim, shared, stream>>>(
         q, k_cache, v_cache, out, start, last_key, q_heads, kv_heads, dim,
-        window, scale);
+        window, scale, kv_capacity);
   else
     BlockAttentionKernel<false><<<grid, dim, shared, stream>>>(
         q, k_cache, v_cache, out, start, last_key, q_heads, kv_heads, dim,
-        window, scale);
+        window, scale, kv_capacity);
   CheckLaunch("attention");
 }
 

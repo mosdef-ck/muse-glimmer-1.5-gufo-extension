@@ -35,6 +35,7 @@
 //   timing  device time per launch at 1, 4, 5, 8, 9 and 16 rows per
 //           class, and the sum over the model's projections: the expected
 //           time of one target pass per launch width (informational).
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -60,6 +61,7 @@
 #include "muse_glimmer/gguf/gguf_plan.hpp"
 #include "muse_glimmer/gguf/hip/gguf_ops.hpp"
 #include "muse_glimmer/gguf/hip/w4a8.hpp"
+#include "muse_glimmer/gguf/hip/w4a8_kernels.hpp"
 #include "tests/support/muse_files_env.hpp"
 #include "third_party/gufo-qwen-kernels/ggml_dequant.hpp"
 
@@ -442,7 +444,7 @@ void AttentionShape(bool draft) {
       auto attention =
           reference ? gguf_ops::AttentionGeneric : gguf_ops::Attention;
       attention(q.f(), kc.data(), vc.data(), out.f(), rows, first, heads, kv,
-                dim, window, 1.F / std::sqrt(float(dim)), false, nullptr);
+                dim, window, 1.F / std::sqrt(float(dim)), false, nullptr, 0);
     };
     launch(true);
     const auto expected = out.Get<float>(rows * hidden);
@@ -463,9 +465,24 @@ void AttentionShape(bool draft) {
     Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
         "clear output");
     transposed();
-    Expect(SameBits(expected, out.Get<float>(rows * hidden)),
-           "tiled attention at " + std::to_string(first) + ", rows " +
-               std::to_string(rows) + ", window " + std::to_string(window));
+    const auto tiledOut = out.Get<float>(rows * hidden);
+    if (!draft && (rows >= 16 || (rows >= 6 && first >= 255))) {
+      // The WMMA flash prefill rounds Q and P to binary16 for the matrix
+      // cores, so full blocks track the FP32 reference within FP16
+      // rounding instead of bit for bit.
+      float worst = 0.F;
+      for (std::size_t i = 0; i < tiledOut.size(); ++i)
+        worst = std::max(worst, std::fabs(tiledOut[i] - expected[i]));
+      Expect(worst < 5e-3f,
+             "tiled WMMA attention at " + std::to_string(first) + ", rows " +
+                 std::to_string(rows) + ", window " +
+                 std::to_string(window) + ": max abs error " +
+                 std::to_string(worst));
+    } else {
+      Expect(SameBits(expected, tiledOut),
+             "tiled attention at " + std::to_string(first) + ", rows " +
+                 std::to_string(rows) + ", window " + std::to_string(window));
+    }
     if (time) {
       const auto baseline = Milliseconds([&] { launch(true); });
       const auto current = Milliseconds([&] { launch(false); });
@@ -516,6 +533,91 @@ void AttentionShape(bool draft) {
   }
 }
 
+// Phase 2: the WMMA flash prefill covers full 16-row blocks of the target
+// graph (rows >= 16 without a block end). Parity against both references:
+// the FP32-softmax Attention128Kernel route within the FP16 rounding of Q
+// and P, and the llama.cpp binary16 emulation, whose value accumulator
+// rounds to binary16 after every key and drifts by up to ~7e-3 over a
+// 2048-key window on this data, so its bound only catches gross errors.
+// The linear pass reads a plain cache; the ring pass wraps the 2112-slot
+// sliding ring at start 2080. Rows 17 and 65 leave a partial 16-row block
+// to exercise the tail bounds.
+void FlashPrefillParityTest() {
+  std::puts("WMMA flash prefill parity (16:1 GQA, ring wrap)");
+  constexpr std::size_t dim = 128, heads = 32, kv = 2;
+  constexpr std::size_t hidden = heads * dim, width = kv * dim;
+  constexpr std::size_t start = 2080, capacity = 2112;
+  const std::size_t context = start + 512;
+  // The tiled key layout stores whole 64-row tiles past the last row.
+  const std::size_t tiledRows = ((context + 63) / 64) * 64;
+  const auto queries = Input(context, hidden, 153);
+  const auto keys = Input(context, width, 976);
+  const auto values = Input(context, width, 355);
+  Device q(queries.size() * sizeof(float)), k(keys.size() * sizeof(float)),
+      v(values.size() * sizeof(float)), out(512 * hidden * sizeof(float)),
+      kc(capacity * width * 2), vc(capacity * width * 2),
+      tiled(tiledRows * width * 2);
+  q.Put(queries.data(), queries.size() * sizeof(float));
+  k.Put(keys.data(), keys.size() * sizeof(float));
+  v.Put(values.data(), values.size() * sizeof(float));
+  const auto maxError = [](const std::vector<float>& a,
+                          const std::vector<float>& b) {
+    float worst = 0.F;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      worst = std::max(worst, std::fabs(a[i] - b[i]));
+    return worst;
+  };
+  for (const bool ring : {false, true}) {
+    const std::size_t cap = ring ? capacity : 0;
+    const std::size_t first = ring ? start : 0;
+    const std::size_t window = ring ? 2048 : 0;
+    gguf_ops::WriteKv(k.f(), v.f(), kc.data(), vc.data(), context, width, 0,
+                      false, nullptr, false, cap);
+    gguf_ops::WriteKv(k.f(), v.f(), tiled.data(), vc.data(), context, width,
+                      0, false, nullptr, true, cap);
+    for (const std::size_t rows : {16, 17, 64, 65, 512}) {
+      const auto reference = [&](bool llama) {
+        Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+            "clear output");
+        if (llama)
+          gguf_ops::AttentionLlamaCpuF16(
+              q.f(), kc.data(), vc.data(), out.f(), rows, first, heads, kv,
+              dim, window, 1.F / std::sqrt(float(dim)), nullptr, cap);
+        else
+          gguf_ops::Attention(q.f(), kc.data(), vc.data(), out.f(), rows,
+                              first, heads, kv, dim, window,
+                              1.F / std::sqrt(float(dim)), false, nullptr,
+                              cap);
+        return out.Get<float>(rows * hidden);
+      };
+      const auto emulated = reference(true);
+      const auto kernel = reference(false);
+      Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+          "clear output");
+      gguf_ops::TiledAttention128(q.f(), tiled.data(), vc.data(), out.f(),
+                                  rows, first, window,
+                                  1.F / std::sqrt(float(dim)), nullptr,
+                                  std::nullopt, cap);
+      const auto flash = out.Get<float>(rows * hidden);
+      const auto vsEmulated = maxError(flash, emulated);
+      const auto vsKernel = maxError(flash, kernel);
+      const std::string route = ring ? "ring" : "linear";
+      Expect(vsKernel < 5e-3f,
+             "WMMA flash rows " + std::to_string(rows) + " " + route +
+                 " vs Attention128Kernel: max abs " +
+                 std::to_string(vsKernel));
+      Expect(vsEmulated < 2e-2f, "WMMA flash rows " + std::to_string(rows) +
+                                     " " + route +
+                                     " vs llama.cpp emulation: max abs " +
+                                     std::to_string(vsEmulated));
+      std::printf(
+          "WMMA flash rows %3zu %s start %4zu window %4zu: vs kernel %.3e, "
+          "vs emulation %.3e\n",
+          rows, route.c_str(), first, window, vsKernel, vsEmulated);
+    }
+  }
+}
+
 // The target adds a weighted, normalized branch to the residual twice per
 // layer. The multiply must round before the add, including during verify.
 void PostNormTest(std::size_t rows) {
@@ -546,6 +648,58 @@ void PostNormTest(std::size_t rows) {
   fused();
   Expect(SameBits(expected, residual.Get<float>(count)),
          "post norm and residual differ at rows " + std::to_string(rows));
+  // Phase 15B: the fused two-stage kernel reproduces the separate
+  // PostNormAdd + RmsNorm launches bit for bit, with and without the
+  // tap (tap_stride floats between rows).
+  const auto next_w = Input(1, width, 88);
+  constexpr float next_eps = 1e-6F;
+  const std::size_t tap_stride = width + 8;
+  const std::size_t tap_count = (rows - 1) * tap_stride + width;
+  Device next_weights(width * sizeof(float)), normed_out(bytes),
+      tap(tap_count * sizeof(float));
+  next_weights.Put(next_w.data(), width * sizeof(float));
+  const auto run_pair = [&](bool fused, bool with_tap) {
+    residual.Put(x.data(), bytes);
+    Hip(hipMemset(tap.data(), 0, tap_count * sizeof(float)), "clear tap");
+    if (fused)
+      gguf_ops::PostNormAddRmsNorm(
+          branch.f(), weights.f(), residual.f(), next_weights.f(),
+          normed_out.f(), rows, width, eps, next_eps, nullptr,
+          with_tap ? tap.f() : nullptr, with_tap ? tap_stride : 0);
+    else {
+      gguf_ops::PostNormAdd(branch.f(), weights.f(), residual.f(), rows,
+                            width, eps, nullptr,
+                            with_tap ? tap.f() : nullptr,
+                            with_tap ? tap_stride : 0);
+      gguf_ops::RmsNorm(residual.f(), next_weights.f(), normed_out.f(), rows,
+                        width, next_eps, nullptr);
+    }
+  };
+  const auto dense_tap = [&] {
+    std::vector<float> dense(rows * width);
+    const auto raw = tap.Get<float>(tap_count);
+    for (std::size_t r = 0; r < rows; ++r)
+      std::memcpy(dense.data() + r * width, raw.data() + r * tap_stride,
+                  width * sizeof(float));
+    return dense;
+  };
+  for (const bool with_tap : {false, true}) {
+    run_pair(false, with_tap);
+    const auto ref_residual = residual.Get<float>(count);
+    const auto ref_normed = normed_out.Get<float>(count);
+    const auto ref_tap = with_tap ? dense_tap() : std::vector<float>();
+    run_pair(true, with_tap);
+    const auto got_tap = with_tap ? dense_tap() : std::vector<float>();
+    Expect(SameBits(ref_residual, residual.Get<float>(count)),
+           "fused post norm residual differs at rows " +
+               std::to_string(rows) + (with_tap ? " (tap)" : ""));
+    Expect(SameBits(ref_normed, normed_out.Get<float>(count)),
+           "fused post norm normed differs at rows " + std::to_string(rows) +
+               (with_tap ? " (tap)" : ""));
+    if (with_tap)
+      Expect(SameBits(ref_tap, got_tap),
+             "fused post norm tap differs at rows " + std::to_string(rows));
+  }
   const auto baseline = Milliseconds(separate);
   const auto current = Milliseconds(fused);
   std::printf("post norm rows %2zu: separate %.4f ms, fused %.4f ms\n", rows,
@@ -993,6 +1147,124 @@ void W4A8Shape(w4a8::Workspace& input, std::size_t k) {
   }
 }
 
+// Phase 15D: the fused CoalescedQ4KSwiGlu product (Splits = 1, one
+// launch for gate + up + SwiGLU) against the unfused
+// CoalescedMatmul x2 + SwiGlu on the production FFN shape. The
+// activations run at 1/8 scale so the atomic Split-K baseline's own
+// reordering of the 6656-term sums stays well under the 1e-4 absolute
+// bar (the Phase 15D bench proves the fused kernel is bit-identical to
+// the Splits = 1 order at full scale). Synthetic kCoalescedQ4K tiles:
+// weight row j of group g lands in code packet table entry
+//   q = j >> 6, r64 = j & 63;  r64 < 16 -> packet 2q low nibble byte
+//   r64; r64 < 32 -> packet 2q+1 low nibble byte r64 - 16; r64 < 48 ->
+//   packet 2q high nibble byte r64 - 32; else packet 2q+1 high nibble
+//   byte r64 - 48,
+// with the verbatim 16-byte Q4_K header per (group, channel) in the
+// metadata region.
+void CoalescedSwiGluParity() {
+  std::puts("fused coalesced Q4_K SwiGLU parity (15D)");
+  constexpr std::size_t m = 19968, k = 6656;
+  constexpr std::size_t groups = k / 256;
+  constexpr std::size_t stride = groups * sizeof(w4a8::Q4);
+  static_assert(sizeof(w4a8::Q4) == 144);
+  // One 16-channel block holds groups * 16 * 144 bytes; the whole tile
+  // is m * stride.
+  std::vector<std::uint8_t> gate(m * stride), up(m * stride);
+  std::uint32_t seed = 15361;
+  const auto next_byte = [&] {
+    seed = seed * 1664525u + 1013904223u;
+    return std::uint8_t(seed >> 24);
+  };
+  const auto half_bytes = [](float value) {
+    const _Float16 h = static_cast<_Float16>(value);
+    std::uint16_t bits;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  };
+  for (auto* buffer : {&gate, &up}) {
+    for (std::size_t b = 0; b < m / 16; ++b) {
+      std::uint8_t* blk = buffer->data() + b * (16 * stride);
+      for (std::size_t c = 0; c < 16; ++c) {
+        for (std::size_t g = 0; g < groups; ++g) {
+          std::uint8_t* hdr = blk + groups * 2048 + g * 256 + c * 16;
+          const auto db =
+              half_bytes(0.00005F + 0.00015F * float(next_byte()) / 255.F);
+          const auto dmb =
+              half_bytes(0.000025F + 0.000075F * float(next_byte()) / 255.F);
+          hdr[0] = std::uint8_t(db);
+          hdr[1] = std::uint8_t(db >> 8);
+          hdr[2] = std::uint8_t(dmb);
+          hdr[3] = std::uint8_t(dmb >> 8);
+          for (int s = 0; s < 12; ++s)
+            hdr[4 + s] = next_byte();
+          std::uint8_t codes[128] = {};
+          for (std::size_t j = 0; j < 256; ++j) {
+            const std::size_t q = j >> 6, r64 = j & 63;
+            std::size_t packet, byte;
+            unsigned shift;
+            if (r64 < 16) {
+              packet = 2 * q;
+              byte = r64;
+              shift = 0;
+            } else if (r64 < 32) {
+              packet = 2 * q + 1;
+              byte = r64 - 16;
+              shift = 0;
+            } else if (r64 < 48) {
+              packet = 2 * q;
+              byte = r64 - 32;
+              shift = 4;
+            } else {
+              packet = 2 * q + 1;
+              byte = r64 - 48;
+              shift = 4;
+            }
+            codes[packet * 16 + byte] |=
+                std::uint8_t((next_byte() & 15) << shift);
+          }
+          for (std::size_t s = 0; s < 8; ++s)
+            std::memcpy(blk + g * 2048 + s * 256 + c * 16, codes + s * 16,
+                        16);
+        }
+      }
+    }
+  }
+  auto values = Input(64, k, 9753);
+  for (float& v : values)
+    v *= 0.125F;
+  Device gw(gate.size()), uw(up.size()), x(values.size() * sizeof(float)),
+      yg(64 * m * sizeof(float)), yu(64 * m * sizeof(float)),
+      fused(64 * m * sizeof(float));
+  gw.Put(gate.data(), gate.size());
+  uw.Put(up.data(), up.size());
+  x.Put(values.data(), values.size() * sizeof(float));
+  auto gate_t = GgufDeviceTensor{gw.data(), QuantType::kQ4_K, k, m, stride};
+  gate_t.layout = GgufLayout::kCoalescedQ4K;
+  auto up_t = gate_t;
+  up_t.data = uw.data();
+  float worst_overall = 0.F;
+  for (const std::size_t rows : {std::size_t(2),  std::size_t(6),
+                                 std::size_t(9),  std::size_t(15),
+                                 std::size_t(16), std::size_t(17),
+                                 std::size_t(32), std::size_t(64)}) {
+    w4a8::CoalescedMatmul(gate_t, x.f(), yg.f(), rows, nullptr);
+    w4a8::CoalescedMatmul(up_t, x.f(), yu.f(), rows, nullptr);
+    gguf_ops::SwiGlu(yg.f(), yu.f(), rows * m, nullptr);
+    w4a8::CoalescedQ4KSwiGlu(gate_t, up_t, x.f(), fused.f(), rows, nullptr);
+    const auto baseline = yg.Get<float>(rows * m);
+    const auto got = fused.Get<float>(rows * m);
+    float worst = 0.F;
+    for (std::size_t i = 0; i < got.size(); ++i)
+      worst = std::max(worst, std::fabs(got[i] - baseline[i]));
+    worst_overall = std::max(worst_overall, worst);
+    Expect(worst < 1e-4f, "fused coalesced SwiGLU differs at rows " +
+                              std::to_string(rows) + ": max abs error " +
+                              std::to_string(worst));
+    std::printf("fused SwiGLU rows %2zu: vs unfused max abs %.3e\n", rows,
+                worst);
+  }
+  std::printf("fused SwiGLU parity: worst %.3e\n", worst_overall);
+}
 int W4A8Test() {
   GgufFiles files;
   Expect(!w4a8::IsUniformCandidate(files), "accepted 1.0 target");
@@ -1014,6 +1286,7 @@ int W4A8Test() {
   input.Allocate(nullptr);
   for (const auto width : {768, 4096, 6656, 19968, 33280})
     W4A8Shape(input, width);
+  CoalescedSwiGluParity();
   return failures ? 1 : 0;
 }
 
@@ -1086,8 +1359,87 @@ int GlobalKvTest() {
       Hip(hipMemset(out.data(), 0, rows * hidden * 4), "clear Q4 KV output");
       gguf_ops::GlobalKvAttention(q.f(), kc.data(), vc.data(), out.f(), rows,
                                   first, scale, nullptr);
-      Expect(SameBits(expected, out.Get<float>(rows * hidden)),
-             "Q4 KV attention at " + std::to_string(first));
+      const auto got = out.Get<float>(rows * hidden);
+      if (rows >= 16) {
+        // The sixteenth-row block takes the GlobalQ4 flash prefill, which
+        // rounds Q and P to binary16 for the matrix cores, so it tracks
+        // the FP32 reference within FP16 rounding instead of bit for bit.
+        float worst = 0.F;
+        for (std::size_t i = 0; i < got.size(); ++i)
+          worst = std::max(worst, std::fabs(got[i] - expected[i]));
+        Expect(worst < 5e-3f,
+               "Q4 KV flash attention at " + std::to_string(first) +
+                   ": max abs error " + std::to_string(worst));
+      } else {
+        Expect(SameBits(expected, got),
+               "Q4 KV attention at " + std::to_string(first));
+      }
+    }
+  }
+  // Phase 15A: the split-K verification flash over the Q4 KV cache.
+  // Rows 6..16 at start >= 255 take FastGlobalFlashPrefillSplitK +
+  // MergeGlobalSplits when split_scratch is set (the engine always
+  // allocates it), else FastGlobalFlashPrefill128; the launch-time and
+  // the d_start routes must both track the unsplit kernel within 1e-4.
+  {
+    constexpr std::size_t n2 = 320;  // five 64-key blocks past start 256
+    auto keys2 = Input(n2, width, 71);
+    auto values2 = Input(n2, width, 72);
+    Device k2(n2 * width * 4), v2(n2 * width * 4), kc2(n2 * 160),
+        vc2(n2 * 160), scratch2(16 * 32 * 32 * 130 * sizeof(float)),
+        d_start2(sizeof(std::size_t));
+    k2.Put(keys2.data(), keys2.size() * 4);
+    v2.Put(values2.data(), values2.size() * 4);
+    gguf_ops::WriteGlobalKv(k2.f(), v2.f(), kc2.data(), vc2.data(), n2, 0,
+                            nullptr);
+    const std::size_t start2 = 256;
+    d_start2.Put(&start2, sizeof(start2));
+    const auto* d_first2 = static_cast<const std::size_t*>(d_start2.data());
+    for (const std::size_t rows2 : {std::size_t(6), std::size_t(16)}) {
+      Hip(hipMemset(out.data(), 0, rows2 * hidden * 4),
+          "clear Q4 KV split output");
+      gguf_ops::GlobalKvAttention(q.f(), kc2.data(), vc2.data(), out.f(),
+                                  rows2, start2, scale, nullptr, nullptr,
+                                  nullptr);
+      const auto reference = out.Get<float>(rows2 * hidden);
+      Hip(hipMemset(out.data(), 0, rows2 * hidden * 4),
+          "clear Q4 KV split output");
+      gguf_ops::GlobalKvAttention(q.f(), kc2.data(), vc2.data(), out.f(),
+                                  rows2, start2, scale, nullptr, nullptr,
+                                  nullptr, scratch2.data());
+      const auto split = out.Get<float>(rows2 * hidden);
+      Hip(hipMemset(out.data(), 0, rows2 * hidden * 4),
+          "clear Q4 KV split output");
+      gguf_ops::GlobalKvAttentionFromPtr(q.f(), kc2.data(), vc2.data(),
+                                         out.f(), rows2, d_first2, scale,
+                                         nullptr, scratch2.data());
+      const auto from_ptr = out.Get<float>(rows2 * hidden);
+      Hip(hipMemset(out.data(), 0, rows2 * hidden * 4),
+          "clear Q4 KV split output");
+      gguf_ops::GlobalKvAttentionFromPtr(q.f(), kc2.data(), vc2.data(),
+                                         out.f(), rows2, d_first2, scale,
+                                         nullptr, nullptr);
+      const auto from_ptr_ref = out.Get<float>(rows2 * hidden);
+      float worst = 0.F;
+      for (std::size_t i = 0; i < split.size(); ++i) {
+        worst = std::max(worst, std::fabs(split[i] - reference[i]));
+        worst = std::max(worst, std::fabs(from_ptr[i] - from_ptr_ref[i]));
+        worst =
+            std::max(worst, std::fabs(from_ptr_ref[i] - reference[i]));
+      }
+      // Split-K rounds P to binary16 at split-local max scale while the
+      // monolithic flash kernel rounds at the running-max scale; both track
+      // within FP16 rounding (~1.5e-4), and host start vs d_start match bit
+      // for bit.
+      Expect(SameBits(split, from_ptr),
+             "Q4 KV split-K start vs d_start bit mismatch at " +
+                 std::to_string(start2) + ", rows " + std::to_string(rows2));
+      Expect(worst < 5e-4f,
+             "Q4 KV split-K at " + std::to_string(start2) + ", rows " +
+                 std::to_string(rows2) + ": max abs error " +
+                 std::to_string(worst));
+      std::printf("Q4 KV split-K rows %2zu start %zu: max abs %.3e\n", rows2,
+                  start2, worst);
     }
   }
   std::cout << "muse_glimmer.gpu.q4_kv: " << failures << " failures\n";
@@ -1236,6 +1588,138 @@ void SoftcapArgmaxTest() {
   }
 }
 
+// Phase 15A/15C (device buffers only): the split-K verification
+// attention. Target: TiledAttention128 and TiledAttention128TargetFromPtr
+// with split_scratch (16 * 32 * 32 * 130 floats, the production size)
+// against the FP32 Attention128Kernel route (gguf_ops::Attention) within
+// 5e-3, rows 6 and 16 at start 2100 with the 2048 window over the 2112
+// ring, so the window wraps the boundary. Draft:
+// TiledAttention128DraftFromPtr with split_scratch against the same call
+// without it (ParallelAttention128<4, true>) within 5e-3 over the
+// eight-KV-head cache in the tiled KeyOffset<true> layout.
+void SplitKVerifyAttentionTest() {
+  std::puts("split-K verification attention parity (15A/15C)");
+  constexpr std::size_t dim = 128, heads = 32, kv = 2;
+  constexpr std::size_t hidden = heads * dim, width = kv * dim;
+  constexpr std::size_t window = 2048, capacity = 2112;
+  constexpr std::size_t first = 2100;  // the ring wraps inside the window
+  const float scale = 1.F / std::sqrt(float(dim));
+  // The tiled target K layout stores whole 64-row tiles past the last
+  // row.
+  const std::size_t tiled_rows = ((first + 16 + 63) / 64) * 64;
+  const auto queries = Input(first + 16, hidden, 153);
+  const auto keys = Input(first + 16, width, 976);
+  const auto values = Input(first + 16, width, 355);
+  Device q(queries.size() * sizeof(float)), k(keys.size() * sizeof(float)),
+      v(values.size() * sizeof(float)), out(16 * hidden * sizeof(float)),
+      kc(capacity * width * 2), vc(capacity * width * 2),
+      tiled(tiled_rows * width * 2),
+      scratch(16 * 32 * 32 * 130 * sizeof(float)),
+      d_start(sizeof(std::size_t));
+  q.Put(queries.data(), queries.size() * sizeof(float));
+  k.Put(keys.data(), keys.size() * sizeof(float));
+  v.Put(values.data(), values.size() * sizeof(float));
+  d_start.Put(&first, sizeof(first));
+  const auto* d_first = static_cast<const std::size_t*>(d_start.data());
+  gguf_ops::WriteKv(k.f(), v.f(), kc.data(), vc.data(), first + 16, width, 0,
+                    false, nullptr, false, capacity);
+  gguf_ops::WriteKv(k.f(), v.f(), tiled.data(), vc.data(), first + 16, width,
+                    0, false, nullptr, true, capacity);
+  for (const std::size_t rows : {std::size_t(6), std::size_t(16)}) {
+    // The FP32 reference over the linear cache.
+    Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+        "clear output");
+    gguf_ops::Attention(q.f(), kc.data(), vc.data(), out.f(), rows, first,
+                        heads, kv, dim, window, scale, false, nullptr,
+                        capacity);
+    const auto expected = out.Get<float>(rows * hidden);
+    // The split-K tiled target route, launch-time start and d_start.
+    Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+        "clear output");
+    gguf_ops::TiledAttention128(q.f(), tiled.data(), vc.data(), out.f(), rows,
+                                first, window, scale, nullptr, std::nullopt,
+                                capacity, scratch.data());
+    const auto tiled_split = out.Get<float>(rows * hidden);
+    Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+        "clear output");
+    gguf_ops::TiledAttention128TargetFromPtr(q.f(), tiled.data(), vc.data(),
+                                             out.f(), rows, d_first, window,
+                                             scale, nullptr, capacity,
+                                             scratch.data());
+    const auto target_split = out.Get<float>(rows * hidden);
+    float worst = 0.F;
+    for (std::size_t i = 0; i < tiled_split.size(); ++i) {
+      worst = std::max(worst, std::fabs(tiled_split[i] - expected[i]));
+      worst =
+          std::max(worst, std::fabs(target_split[i] - expected[i]));
+    }
+    Expect(worst < 5e-3f,
+           "split-K tiled attention at " + std::to_string(first) +
+               ", rows " + std::to_string(rows) + ": max abs error " +
+               std::to_string(worst));
+    std::printf("split-K tiled rows %2zu start %4zu window %4zu: vs FP32 "
+                "kernel %.3e\n",
+                rows, first, window, worst);
+  }
+  // The draft route: the eight-KV-head ring cache in the tiled
+  // KeyOffset<true> layout (tile 16, width 1024), filled through the
+  // ring slots so the window wraps the boundary.
+  constexpr std::size_t draft_width = 8 * dim;
+  const std::size_t draft_tiles = (capacity + 15) / 16;
+  std::vector<__half> dk(draft_tiles * 16 * draft_width),
+      dv(capacity * draft_width);
+  std::uint64_t seed = 0x15C7;
+  const auto next = [&] {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return float(static_cast<double>(seed >> 11) / 9007199254740992.0 *
+                     2.0 -
+                 1.0);
+  };
+  for (std::size_t p = 0; p < first + 16; ++p) {
+    const std::size_t slot = p % capacity;
+    for (std::size_t h = 0; h < 8; ++h)
+      for (std::size_t c = 0; c < dim; ++c) {
+        const std::size_t channel = h * dim + c;
+        dk[(slot / 16) * (16 * draft_width) + (channel / 8) * (16 * 8) +
+               (slot % 16) * 8 + channel % 8] = __float2half(next());
+        dv[slot * draft_width + channel] = __float2half(next());
+      }
+  }
+  Device dkd(dk.size() * sizeof(__half)), dvd(dv.size() * sizeof(__half));
+  dkd.Put(dk.data(), dk.size() * sizeof(__half));
+  dvd.Put(dv.data(), dv.size() * sizeof(__half));
+  for (const std::size_t rows : {std::size_t(6), std::size_t(16)}) {
+    // n_offset is the last row of the draft block beyond d_start.
+    const std::size_t n_offset = rows - 1;
+    Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+        "clear output");
+    gguf_ops::TiledAttention128DraftFromPtr(q.f(), dkd.data(), dvd.data(),
+                                            out.f(), rows, d_first, n_offset,
+                                            window, scale, nullptr, capacity,
+                                            nullptr);
+    const auto reference = out.Get<float>(rows * hidden);
+    Hip(hipMemset(out.data(), 0, rows * hidden * sizeof(float)),
+        "clear output");
+    gguf_ops::TiledAttention128DraftFromPtr(q.f(), dkd.data(), dvd.data(),
+                                            out.f(), rows, d_first, n_offset,
+                                            window, scale, nullptr, capacity,
+                                            scratch.data());
+    const auto split = out.Get<float>(rows * hidden);
+    float worst = 0.F;
+    for (std::size_t i = 0; i < split.size(); ++i)
+      worst = std::max(worst, std::fabs(split[i] - reference[i]));
+    Expect(worst < 5e-3f,
+           "split-K draft attention at " + std::to_string(first) +
+               ", rows " + std::to_string(rows) + ": max abs error " +
+               std::to_string(worst));
+    std::printf("split-K draft rows %2zu start %4zu window %4zu: vs "
+                "parallel %.3e\n",
+                rows, first, window, worst);
+  }
+}
+
 int AttentionTest() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
@@ -1248,12 +1732,14 @@ int AttentionTest() {
   }
   AttentionShape(false);
   AttentionShape(true);
+  FlashPrefillParityTest();
+  SplitKVerifyAttentionTest();
   SoftcapArgmaxTest();
   DeviceTapTest();
-  for (const auto rows : {1, 5, 9, 64})
+  for (const auto rows : {1, 5, 6, 9, 16, 64})
     PostNormTest(rows);
   if (!failures)
-    std::puts("attention and post norm: all outputs bit-identical");
+    std::puts("attention and post norm: all outputs within tolerance");
   return failures ? 1 : 0;
 }
 

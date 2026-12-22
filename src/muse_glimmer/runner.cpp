@@ -270,6 +270,9 @@ struct RunnerSetup {
   std::string identity_extra;
   std::size_t target_state_bytes_per_token = kStateBytesPerToken;
   std::size_t drafter_state_bytes_per_token = 0;
+  // The ceiling quoted in Fit()'s error: kBF16MaxContext for the BF16
+  // safetensors runner, kMaxContext (1048576) for the GGUF runner.
+  std::size_t max_context = kMaxContext;
   std::size_t StateBytesPerToken() const {
     return target_state_bytes_per_token + drafter_state_bytes_per_token;
   }
@@ -287,6 +290,7 @@ public:
         engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         context_(context),
+        max_context_(setup.max_context),
         vocabulary_(setup.vocabulary),
         setup_(std::move(setup)),
         spec_enabled_(setup_.speculation.Enabled()) {
@@ -610,7 +614,7 @@ private:
       throw std::invalid_argument(
           "Muse-Glimmer prompt does not fit the configured context of " +
           std::to_string(context_) + " tokens (raise --muse-ctx, at most " +
-          std::to_string(kMaxContext) + ")");
+          std::to_string(max_context_) + ")");
     return tokens;
   }
   std::unique_ptr<e::ComponentCacheResources> Resources(
@@ -635,6 +639,7 @@ private:
   std::shared_ptr<Engine> engine_;
   std::unique_ptr<Tokenizer> tokenizer_;
   std::size_t context_;
+  std::size_t max_context_;
   std::size_t vocabulary_;
   RunnerSetup setup_;
   bool spec_enabled_;
@@ -690,6 +695,16 @@ std::shared_ptr<e::TextModelRunner> CreateRunner(
             e::FindOption<std::int64_t>(options.provider_options, "--muse-ctx"))
       muse_ctx = *value;
     const auto context = ResolveContext(muse_ctx, options.max_context);
+    // The BF16 safetensors engine is measured only to 32768 positions
+    // (hip/upload_plan.hpp kMaxContext, mirrored as kBF16MaxContext because
+    // that header cannot join this translation unit). The 1048576 ceiling
+    // belongs to the GGUF engine and its DFlash-2 drafter.
+    if (context > kBF16MaxContext)
+      throw std::invalid_argument(
+          "Muse-Glimmer BF16 context of " + std::to_string(context) +
+          " exceeds the safetensors engine's ceiling of " +
+          std::to_string(kBF16MaxContext) +
+          " (the larger context is for the GGUF engine; set --muse-ctx)");
     auto files = std::make_unique<ModelFiles>(options.model_path);
     if (context > files->config().text.max_positions)
       throw std::invalid_argument(
@@ -702,6 +717,7 @@ std::shared_ptr<e::TextModelRunner> CreateRunner(
                                    ? "Muse-Glimmer engine could not be created"
                                    : engine_error);
     RunnerSetup setup;
+    setup.max_context = kBF16MaxContext;
     setup.muse15 = files->config().text.IsV15();
     setup.model_id = setup.muse15 ? "muse-glimmer-1.5-30b" : "muse-glimmer-30b";
     setup.state_abi = kStateAbi;
@@ -756,6 +772,18 @@ std::shared_ptr<e::TextModelRunner> CreateGgufRunner(
         e::FindOption<bool>(options.provider_options, "--muse-w4a8");
     const auto* adaptive =
         e::FindOption<bool>(options.provider_options, "--muse-draft-adaptive");
+    // Phase B: the fast prefill route reads appends of at least 96 rows
+    // through BF16 hipBLASLt products (prefill_fast.hpp); with the BF16
+    // output plans it is the GGUF engine's default. --muse-prefill exact
+    // keeps the exact K-quant route.
+    PrefillRoute prefill = PrefillRoute::kFast;
+    if (const auto route = text("--muse-prefill")) {
+      if (*route == "exact")
+        prefill = PrefillRoute::kExact;
+      else if (*route != "fast")
+        throw std::invalid_argument(
+            "--muse-prefill must be exact or fast, not '" + *route + "'");
+    }
     const auto context = ResolveContext(muse_ctx, options.max_context);
 
     gguf::ComponentRequest request;
@@ -789,10 +817,17 @@ std::shared_ptr<e::TextModelRunner> CreateGgufRunner(
           "Muse-Glimmer tokenizer exceeds the GGUF vocabulary");
 
     std::string seam_error;
-    // Fast prefill failed F-1 and remains available only to the probe and tests.
-    std::shared_ptr<Engine> engine(
-        gguf::MakeEngine(components, context, &seam_error,
-                         {.w4a8 = w4a8 && *w4a8, .q4_kv = packed && *packed}));
+    // Phase A: past 64K positions the 1.5 target's K/V is the claim's
+    // unbounded growth; unless --muse-q4-kv was given explicitly (true or
+    // false), switch the global layers to the packed Q4 layout on their own
+    // at that size.
+    const bool auto_q4_kv =
+        packed == nullptr && context > 65536 &&
+        components.model.context_length == gguf::kContext15;
+    const bool q4_kv = (packed && *packed) || auto_q4_kv;
+    std::shared_ptr<Engine> engine(gguf::MakeEngine(
+        components, context, &seam_error,
+        {.w4a8 = w4a8 && *w4a8, .q4_kv = q4_kv, .prefill = prefill}));
     if (!engine)
       throw std::runtime_error(seam_error.empty()
                                    ? "Muse-Glimmer engine could not be created"
@@ -800,7 +835,7 @@ std::shared_ptr<e::TextModelRunner> CreateGgufRunner(
     RunnerSetup setup;
     setup.model_id = components.model.model_id;
     setup.state_abi = "muse-glimmer-gguf-f16kv-v1";
-    if (packed && *packed) {
+    if (q4_kv) {
       setup.state_abi = "muse-glimmer-gguf-globalq4-v1";
       setup.target_state_bytes_per_token = gguf_plan::kMixedKvBytesPerToken;
     }

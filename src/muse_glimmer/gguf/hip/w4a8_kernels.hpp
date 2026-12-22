@@ -19,7 +19,7 @@ __device__ __forceinline__ int Dot4(unsigned a, unsigned b, int c) {
   return __builtin_amdgcn_sudot4(false, a, true, b, c, false);
 }
 
-__device__ __forceinline__ int Dot32(uint4 a, uint4 lo, uint4 hi) {
+__device__ __forceinline__ int2 Dot32Pairs(uint4 a, uint4 lo, uint4 hi) {
   constexpr unsigned mask = 0x0f0f0f0fu;
   int z0 = Dot4(a.x & mask, lo.x, 0);
   int z1 = Dot4((a.x >> 4) & mask, hi.x, 0);
@@ -29,7 +29,12 @@ __device__ __forceinline__ int Dot32(uint4 a, uint4 lo, uint4 hi) {
   z1 = Dot4((a.z >> 4) & mask, hi.z, z1);
   z0 = Dot4(a.w & mask, lo.w, z0);
   z1 = Dot4((a.w >> 4) & mask, hi.w, z1);
-  return z0 + z1;
+  return make_int2(z0, z1);
+}
+
+__device__ __forceinline__ int Dot32(uint4 a, uint4 lo, uint4 hi) {
+  const int2 z = Dot32Pairs(a, lo, hi);
+  return z.x + z.y;
 }
 
 // Match RmsNormKernel's 256 FP64 partial sums of FP32 squares. Each wave
@@ -77,7 +82,8 @@ __device__ __forceinline__ float GatedInput(float x, float other) {
   return (x / (1.F + expf(-x))) * other;
 }
 
-template<int K, int T = 512, bool Normalize = false, bool Gated = false>
+template<int K, int T = 512, bool Normalize = false, bool Gated = false,
+         bool MixedSums = false>
 __global__ void quant(const float* __restrict__ x, uint32_t* __restrict__ x8,
                       float* __restrict__ sums, float* __restrict__ scales,
                       bool panel = false,
@@ -154,12 +160,21 @@ __global__ void quant(const float* __restrict__ x, uint32_t* __restrict__ x8,
       int sum = Dot4(0x01010101u, code, 0);
       sum += __shfl_xor(sum, 1);
       sum += __shfl_xor(sum, 2);
-      sum += __shfl_xor(sum, 8);
-      if (!(t & 11)) {
-        const int slice = (i / 16) * 2 + (i / 4) % 2;
-        const int slot = ((b / 16) * (K / 32) + slice) * 16 + b % 16;
-        // A sum of 32 INT8 codes is exactly representable in FP32.
-        sums[panel ? slot : b * (K / 32) + slice] = float(sum);
+      if constexpr (MixedSums) {
+        sum += __shfl_xor(sum, 4);
+        if (!(t & 7)) {
+          const int slice = i / 8;
+          const int slot = ((b / 16) * (K / 32) + slice) * 16 + b % 16;
+          sums[panel ? slot : b * (K / 32) + slice] = float(sum);
+        }
+      } else {
+        sum += __shfl_xor(sum, 8);
+        if (!(t & 11)) {
+          const int slice = (i / 16) * 2 + (i / 4) % 2;
+          const int slot = ((b / 16) * (K / 32) + slice) * 16 + b % 16;
+          // A sum of 32 INT8 codes is exactly representable in FP32.
+          sums[panel ? slot : b * (K / 32) + slice] = float(sum);
+        }
       }
     }
   }

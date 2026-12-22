@@ -91,6 +91,21 @@ public:
   // Logits and taps of the dropped positions are no longer available.
   virtual void Truncate(std::size_t n) = 0;
 
+  // True when Truncate(n) leaves the K/V cache coherent for the Appends
+  // that follow. A linear cache keeps every position it ever wrote, so the
+  // default accepts any truncation; a sliding-window ring engine answers
+  // for the depth its ring slack allows, and the session replays from 0
+  // when it says no.
+  virtual bool CanTruncate(std::size_t) const {
+    return true;
+  }
+
+  // True when an append of `rows` tokens will take the engine's wide fast
+  // prefill path rather than small-chunk device tap borrowing.
+  virtual bool FastPrefillRows(std::size_t) const {
+    return false;
+  }
+
   // FP32 logits of the last appended position, vocab (202048) values, after
   // final norm, head, output multiplier and softcap. Requires length() > 0.
   virtual std::vector<float> LastLogits() = 0;

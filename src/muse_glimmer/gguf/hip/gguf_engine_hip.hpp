@@ -19,7 +19,10 @@
 // a fresh run.
 //
 // Opt-in W4A8 replaces the 1.5 target's projection arithmetic, including
-// the target head, while retaining row invariance. See docs/W4A8.md.
+// the target head, while retaining row invariance. See docs/W4A8.md. Phase
+// B: W4A8 pairs with the fast route -- a fast chunk dequantizes the
+// W4A8-repacked tiles to BF16 (prefill_fast.hpp), the short appends and the
+// head keep the W4A8 kernels.
 //
 // Fast prefill (GgufEngineOptions::prefill = kFast, off by default): appends
 // of at least fast_min_rows rows read the prompt in chunks of up to
@@ -53,7 +56,7 @@ namespace muse_glimmer {
 struct GgufDeviceTensor;
 
 struct GgufEngineOptions {
-  // Positions the K/V cache holds: 1..32768, default 8192.
+  // Positions the K/V cache holds: 1..1048576, default 8192.
   std::size_t context = gguf_plan::kDefaultContext;
   // FP32 keys and values instead of binary16 (the tiny-model gate K1 runs
   // both; production uses binary16 as llama.cpp does).
@@ -82,7 +85,9 @@ struct GgufEngineOptions {
   // llama.cpp CPU reference (gate Q-T5) comes from that rounding.
   bool emulate_q8k_activations = false;
   // Dynamic per-token INT8 activation quantization at target projections.
-  // Requires the 1.5 uniform Q4_K layout. Leaves draft projections unchanged.
+  // Requires the 1.5 uniform Q4_K layout. The engine leaves the draft
+  // projections to the drafter, which mirrors this option at creation
+  // (Phase 4, draft/hip/hip_drafter.hip).
   bool w4a8 = false;
   bool q4_kv = false;  // 1.5 global layers only
   // Diagnostic only, never set by the provider: attention with the
@@ -106,14 +111,17 @@ struct GgufEngineOptions {
   // release 0.3.0 launched. kFast: appends of at least fast_min_rows rows go
   // through the fast route in chunks of up to fast_chunk_rows rows (a
   // multiple of 64, at most 4096); its scratch is allocated and claimed only
-  // then. Only tests and the diagnostic probe select kFast.
-  // The provider always uses kExact.
+  // then. The struct default stays kExact (the probe and the tests choose
+  // per run); the GGUF provider passes kFast unless --muse-prefill exact.
   PrefillRoute prefill = PrefillRoute::kExact;
   std::size_t fast_min_rows = gguf_plan::kFastMinRows;
   std::size_t fast_chunk_rows = gguf_plan::kFastChunkRows;
   // Fast route only: take hipBLASLt's FP32 output where the device has it
-  // (probed at creation); false forces the BF16 output, widened (diagnostic).
-  bool fast_float_output = true;
+  // (probed at creation). False (the default since Phase B) keeps the
+  // BF16-output plans, widened to FP32 by a kernel: on gfx1151 the FP32-
+  // output plans measured about eight times slower than the BF16-output ones
+  // for the FFN products (docs/MODEL-CONTRACTS.md, "Fast prefill").
+  bool fast_float_output = false;
   // Stage timers (gguf_profile.hpp): every stage boundary waits for the
   // stream. Never set by the provider; the probe's --profile.
   bool stage_timers = false;
@@ -151,6 +159,13 @@ public:
   // draft suffix); otherwise it throws std::logic_error until the next
   // Append. AllLogits throws until the next Append.
   void Truncate(std::size_t n) override;
+  // Phase A: the sliding layers keep a ring of plan::SwaRingCapacity
+  // positions; a rollback deeper than the ring's slack over the window
+  // would leave stale keys inside a later query's window, so the engine
+  // refuses it and the session replays from 0. A DFlash-2 block (1..16
+  // rows) always fits the slack.
+  bool CanTruncate(std::size_t n) const override;
+  bool FastPrefillRows(std::size_t rows) const override;
   std::vector<float> LastLogits() override;
   std::vector<float> AllLogits() override;
   bool TryArgmaxRows(std::span<std::int32_t> predictions,

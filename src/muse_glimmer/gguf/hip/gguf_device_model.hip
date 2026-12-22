@@ -147,7 +147,8 @@ const GgufDeviceTensor& GgufDeviceModel::Get(GgufRole role, int layer) const {
 }
 
 void GgufDeviceModel::RepackLayers(GgufLayout layout, hipStream_t stream) {
-  if (layout != GgufLayout::kW4A8 && layout != GgufLayout::kCompact)
+  if (layout != GgufLayout::kW4A8 && layout != GgufLayout::kW4A8Mixed &&
+      layout != GgufLayout::kCompact && layout != GgufLayout::kCoalescedQ4K)
     throw std::invalid_argument("Muse-Glimmer GGUF: invalid repack layout");
   for (std::size_t layer = 0; layer < layers_; ++layer) {
     for (const auto role : kGgufLayerRoles) {
@@ -155,11 +156,51 @@ void GgufDeviceModel::RepackLayers(GgufLayout layout, hipStream_t stream) {
         continue;
       const auto i = Index(role, static_cast<int>(layer));
       auto& t = tensors_[i];
-      if (layout == GgufLayout::kCompact)
+      if (layout == GgufLayout::kCompact) {
         gguf_ops::RepackCompact(buffers_[i].data(), t, stream);
-      else
+        t.layout = layout;
+      } else if (layout == GgufLayout::kW4A8Mixed ||
+                 layout == GgufLayout::kCoalescedQ4K) {
+        // Phase 9: only the Q4_K layer matrices of a supported shape take
+        // the mixed tiling; the Q6_K matrices (and any other type or shape)
+        // keep their canonical layout and read through the canonical
+        // kernels. Embeddings, the shared output head and the norms are
+        // never touched.
+        // Phase 9B: kCoalescedQ4K produces the identical tile through the
+        // same repack and only marks the descriptor differently, so the
+        // lossless readers (prefill_fast.hip and w4a8::CoalescedMatmul)
+        // pick it up.
+        if (t.type == QuantType::kQ4_K && t.rows % 16 == 0 &&
+            (t.cols == 4096 || t.cols == 6656 || t.cols == 19968) &&
+            t.rows <= 202048) {
+          w4a8::RepackMixedLayer(buffers_[i].data(), t, stream);
+          t.layout = layout == GgufLayout::kCoalescedQ4K
+                         ? GgufLayout::kCoalescedQ4K
+                         : GgufLayout::kW4A8Mixed;
+        } else if (t.type == QuantType::kQ6_K && t.rows % 16 == 0 &&
+                   t.cols % 256 == 0) {
+          // Phase 14A: the Q6_K layer matrices of these two routes take
+          // the coalesced tile (w4a8::RepackCoalescedQ6K) as well; the
+          // lossless readers (prefill_fast.hip and
+          // w4a8::CoalescedQ6KMatmul) pick the descriptor up.
+          w4a8::RepackCoalescedQ6K(buffers_[i].data(), t, stream);
+          t.layout = GgufLayout::kCoalescedQ6K;
+        }
+      } else {
         w4a8::RepackLayer(buffers_[i].data(), t, stream);
-      t.layout = layout;
+        t.layout = layout;
+      }
+    }
+  }
+  // Phase 14A: the shared output head (Q6_K on the 1.5 target) joins the
+  // coalesced route in these two layouts too; kTokenEmbd stays untouched.
+  if (layout == GgufLayout::kCoalescedQ4K ||
+      layout == GgufLayout::kW4A8Mixed) {
+    const auto i = Index(GgufRole::kOutput, -1);
+    auto& t = tensors_[i];
+    if (t.type == QuantType::kQ6_K && t.rows % 16 == 0 && t.cols % 256 == 0) {
+      w4a8::RepackCoalescedQ6K(buffers_[i].data(), t, stream);
+      t.layout = GgufLayout::kCoalescedQ6K;
     }
   }
   native::Check(hipStreamSynchronize(stream), "repack GGUF layer matrices");

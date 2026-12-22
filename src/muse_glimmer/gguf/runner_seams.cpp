@@ -15,6 +15,7 @@
 #include "muse_glimmer/gguf/drafter_source.hpp"
 #include "muse_glimmer/gguf/gguf_engine.hpp"
 #include "muse_glimmer/gguf/gguf_files.hpp"
+#include "muse_glimmer/gguf/hip/gguf_engine_hip.hpp"
 
 namespace muse_glimmer::gguf {
 
@@ -23,8 +24,11 @@ std::unique_ptr<Engine> MakeEngine(const Components& components,
                                    GgufPrecision precision) {
   try {
     const auto files = OpenGgufFiles(components.model.path);
+    // Phase B: the route the caller chose (GgufPrecision::prefill, fast by
+    // default) reaches the engine here; the runner sets it from
+    // --muse-prefill.
     return CreateGgufEngine(files, static_cast<std::uint32_t>(context),
-                            PrefillRoute::kExact, error, nullptr, precision);
+                            precision.prefill, error, nullptr, precision);
   } catch (const std::exception& failure) {
     if (error)
       *error = failure.what();
@@ -55,10 +59,14 @@ std::unique_ptr<DraftSource> MakeDrafter(const Components& components,
                     std::end(kDrafterTapLayers)))
       throw std::runtime_error(
           "the drafter's target layers are not the taps 1, 13, 25, 37, 49");
+    // Phase 4: the drafter's W4A8 mirrors the target engine's option; the
+    // engine's choice is fixed before the drafter is created.
+    const auto* target = dynamic_cast<const GgufEngine*>(&engine);
+    const bool w4a8 = target && target->options().w4a8;
     // The device drafter copies every tensor to the device: `files` (and its
     // mapping) may close when this returns.
-    auto drafter =
-        CreateHipDrafter(*files, static_cast<std::uint32_t>(context), error);
+    auto drafter = CreateHipDrafter(*files, static_cast<std::uint32_t>(context),
+                                    w4a8, error);
     if (!drafter)
       return nullptr;
     // blocks x (K and V) x KV heads x head size x binary16, per position

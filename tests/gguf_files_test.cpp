@@ -248,6 +248,16 @@ void Plan() {
              plan::FirstKey(2048, 2048) == 1 &&
              plan::FirstKey(5000, 2048) == 2953 && plan::FirstKey(9, 0) == 0,
          "sliding key range");
+  // Phase A: the sliding-window ring capacity.
+  Expect(plan::kSwaRingSlack == 64, "the ring slack is 64");
+  Expect(plan::SwaRingCapacity(1048576, 2048) == 2112 &&
+             plan::SwaRingCapacity(8192, 2048) == 2112 &&
+             plan::SwaRingCapacity(4096, 2048) == 2112 &&
+             plan::SwaRingCapacity(100, 2048) == 100 &&
+             plan::SwaRingCapacity(4096, 0) == 4096,
+         "the ring holds the window plus slack, never past the context");
+  Expect(plan::SwaRingCapacity(1048576, 2048) % plan::kAttentionTile == 0,
+         "the ring capacity is a multiple of the attention tile");
   for (std::size_t p = 0; p < 40; ++p)
     for (std::size_t key = 0; key <= p; ++key) {
       const bool masked = p - key >= 8;
@@ -259,14 +269,18 @@ void Plan() {
   plan::RopeTables(500000.0F, 128, 3, cosines, sines);
   Expect(cosines.size() == 3 * 64 && cosines[0] == 1.0F && sines[0] == 0.0F,
          "RoPE table at position 0");
-  Expect(cosines[64] == std::cos(1.0F) && sines[64] == std::sin(1.0F),
+  // The angle recurrence runs in double and only the stored cos and sin are
+  // FP32 (an FP32 theta has an ULP above 0.03 near the 1048576 maximum), so
+  // the check mirrors that arithmetic operation for operation.
+  Expect(cosines[64] == static_cast<float>(std::cos(1.0)) &&
+             sines[64] == static_cast<float>(std::sin(1.0)),
          "RoPE pair 0 at position 1");
-  // ggml_rope_cache_init: theta *= powf(base, -2/dim) once per pair.
-  float theta = 2.0F;
-  const float step = std::pow(500000.0F, -2.0F / 128.0F);
+  // ggml_rope_cache_init shape: theta *= pow(base, -2/dim) once per pair.
+  double theta = 2.0;
+  const double step = std::pow(500000.0, -2.0 / 128.0);
   for (std::size_t i = 0; i < 64; ++i) {
-    Expect(cosines[128 + i] == std::cos(theta) &&
-               sines[128 + i] == std::sin(theta),
+    Expect(cosines[128 + i] == static_cast<float>(std::cos(theta)) &&
+               sines[128 + i] == static_cast<float>(std::sin(theta)),
            "RoPE recurrence pair " + std::to_string(i));
     theta *= step;
   }
@@ -285,13 +299,22 @@ void Plan() {
   reject_mixed(false);
   official.train_context = gguf::kContext15;
   reject_mixed(true);
+  // Phase A: the 39 sliding layers keep a ring of SwaRingCapacity
+  // positions, the 13 global layers the whole context.
   const auto mixed = plan::PlanMemory(official, 0, 32768, false, false, true);
-  Expect(mixed.kv_cache == 44096ULL * 32768,
+  Expect(mixed.kv_cache ==
+             2ULL * (13 * 32768 * plan::kGlobalKvRowBytes +
+                     39 * plan::SwaRingCapacity(32768, 2048) * 256 * 2) +
+                13 * plan::GlobalBlockCount(32768) *
+                    plan::kGlobalBlockBoundBytes,
          "mixed global and sliding cache allocation");
   const auto memory =
       plan::PlanMemory(official, 15'865'000'000ULL, 8192, false, false);
-  Expect(memory.kv_cache == 2ULL * 52 * 8192 * 256 * 2,
-         "binary16 K/V bytes at 8192");
+  Expect(memory.kv_cache ==
+             2ULL * (13 * 8192 + 39 * plan::SwaRingCapacity(8192, 2048)) *
+                 256 *
+                 2,
+         "binary16 K/V bytes at 8192, ring on the sliding layers");
   Expect(memory.rope_tables == 2ULL * 8192 * 64 * 4, "RoPE table bytes");
   const auto fp32 = plan::PlanMemory(official, 0, 8192, true, false);
   Expect(fp32.kv_cache == 2 * memory.kv_cache, "FP32 K/V doubles the cache");
@@ -301,6 +324,71 @@ void Plan() {
         plan::PlanMemory(official, 15'865'000'000ULL, context, false, false);
     std::printf("context %zu: K/V %.3f GB, total %.3f GB\n", context,
                 m.kv_cache / 1e9, m.Total() / 1e9);
+  }
+
+  // 1M context (plan::kMaxContext): the claim, the split at the very
+  // edge of the context and the RoPE tables at the maximum position.
+  Expect(plan::kMaxContext == 1048576, "the plan maximum is the native 1M");
+  const auto max_fp16 =
+      plan::PlanMemory(official, 15'865'000'000ULL, 1048576, false, false);
+  Expect(max_fp16.kv_cache ==
+             2ULL * (13 * 1048576 + 39 * plan::SwaRingCapacity(1048576, 2048)) *
+                 256 * 2,
+         "binary16 K/V bytes at 1048576");
+  Expect(max_fp16.rope_tables == 2ULL * 1048576 * 64 * 4,
+         "RoPE table bytes at 1048576");
+  const auto max_q4 = plan::PlanMemory(official, 15'865'000'000ULL, 1048576,
+                                       false, false, true);
+  Expect(max_q4.kv_cache ==
+             2ULL * (13 * 1048576 * plan::kGlobalKvRowBytes +
+                     39 * plan::SwaRingCapacity(1048576, 2048) * 256 * 2) +
+                13 * plan::GlobalBlockCount(1048576) *
+                    plan::kGlobalBlockBoundBytes,
+         "Q4 global K/V bytes at 1048576");
+  Expect(max_q4.rope_tables == 2ULL * 1048576 * 64 * 4,
+         "Q4 RoPE table bytes at 1048576");
+  const auto edge = plan::SplitAppend(1048568, 8, 1048576);
+  Expect(edge.size() == 1 && edge[0].begin == 0 && edge[0].rows == 8 &&
+             edge[0].start == 1048568 && !edge[0].fast,
+         "the last 8 positions split as one exact chunk");
+  threw = false;
+  try {
+    (void)plan::SplitAppend(1048568, 9, 1048576);
+  } catch (const std::length_error&) {
+    threw = true;
+  }
+  Expect(threw, "one position past 1048576 throws length_error");
+  const auto fast_full = plan::SplitFastAppend(
+      0, 1048576, 1048576, plan::kFastChunkRows, plan::kFastMinRows);
+  std::size_t fast_rows = 0;
+  for (const auto& chunk : fast_full) {
+    fast_rows += chunk.rows;
+    Expect(chunk.fast && chunk.rows == plan::kFastChunkRows &&
+               chunk.start == chunk.begin,
+           "a fast chunk of the 1048576 context");
+  }
+  Expect(fast_full.size() == 1024 && fast_rows == 1048576 &&
+             fast_full.back().begin + fast_full.back().rows == 1048576,
+         "the whole 1048576 context in 1024 fast chunks");
+  const auto fast_edge = plan::SplitFastAppend(
+      1048568, 8, 1048576, plan::kFastChunkRows, plan::kFastMinRows);
+  Expect(fast_edge.size() == 1 && fast_edge[0].rows == 8 &&
+             fast_edge[0].start == 1048568 && !fast_edge[0].fast,
+         "a short append at the context edge stays on the exact route");
+  plan::RopeTables(500000.0F, 128, 1048576, cosines, sines);
+  Expect(cosines.size() == 1048576ULL * 64 && sines.size() == 1048576ULL * 64,
+         "one RoPE row per position up to 1048576");
+  // The last row (p = 1048575) against the double recurrence, mirroring the
+  // arithmetic operation for operation: only the stored cos and sin are FP32.
+  const double max_step = std::pow(500000.0, -2.0 / 128.0);
+  double max_theta = 1048575.0;
+  for (std::size_t i = 0; i < 64; ++i) {
+    const float want_cos = static_cast<float>(std::cos(max_theta));
+    const float want_sin = static_cast<float>(std::sin(max_theta));
+    Expect(cosines[1048575ULL * 64 + i] == want_cos &&
+               sines[1048575ULL * 64 + i] == want_sin,
+           "RoPE pair " + std::to_string(i) + " at the 1048576 maximum");
+    max_theta *= max_step;
   }
 }
 

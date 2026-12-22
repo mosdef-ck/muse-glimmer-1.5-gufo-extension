@@ -9,6 +9,7 @@
 #pragma STDC FP_CONTRACT OFF
 #pragma clang fp contract(off)
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -45,6 +46,41 @@ void Zero(native::DeviceBuffer& buffer) {
           "clear Muse-Glimmer GGUF scratch");
 }
 
+// Phase 13B-2: the largest append one captured graph serves -- the
+// drafter's block width (draft/hip/drafter_plan.hpp plan::kBlockRows);
+// rows 1..kGraphRows are indexed 1..kGraphRows of append_graphs.
+constexpr std::size_t kGraphRows = 16;
+
+// Phase 13B-2: one captured HIP graph per (rows, device taps) of the
+// steady-state Append forward. The captured *FromPtr kernels read the
+// round's first position from graph_start and the ids from the constant
+// ids allocation, so one exec serves every round: no node updates, no
+// recapture as the position advances. The metadata invalidates the exec
+// when the tap destination, the tap mask, the ids pointer or the tap
+// stride change (the kernels' node parameters cannot follow those).
+struct CapturedAppendGraph {
+  hipGraphExec_t exec = nullptr;
+  float* tap_ptr = nullptr;
+  std::uint64_t tap_mask = 0;
+  const void* ids_ptr = nullptr;
+  std::size_t tap_stride = 0;
+};
+
+// Ends an unfinished capture if the captured body throws, so the stream
+// never stays in capture mode (matching hip_drafter.hip). A completed
+// capture deactivates it first.
+struct CaptureGuard {
+  hipStream_t stream = nullptr;
+  bool active = true;
+  ~CaptureGuard() {
+    if (active) {
+      hipGraph_t discarded = nullptr;
+      if (hipStreamEndCapture(stream, &discarded) == hipSuccess && discarded)
+        (void)hipGraphDestroy(discarded);
+    }
+  }
+};
+
 std::vector<TopEntry> TopLowest(std::span<const float> p, std::size_t k) {
   std::vector<std::int32_t> order(p.size());
   for (std::size_t i = 0; i < p.size(); ++i)
@@ -73,12 +109,25 @@ struct GgufEngine::Impl {
   hipStream_t stream = nullptr;
   std::unique_ptr<GgufDeviceModel> model;
   std::vector<native::DeviceBuffer> keys, values;
+  // Phase 5: per-layer exact block bounds of the Q4 global layers (only
+  // Packed layers are non-empty) and the shared block-selection scratch
+  // (5 decode rows x 32 heads x 52 words: count + up to 50 block ids).
+  std::vector<native::DeviceBuffer> key_bounds;
+  native::DeviceBuffer sparse_blocks;
+  // Phase 6: shared exact 16:1 GQA split-K scratch for global decode
+  // (5 rows x 32 heads x 16 splits x (m, sum, acc[128]) floats).
+  native::DeviceBuffer global_split_scratch;
+  // Phase 13B-2: the device first position of the captured Append graphs
+  // (the *FromPtr kernels read it) and one exec per (rows, device taps).
+  native::DeviceBuffer graph_start;
+  std::array<std::array<CapturedAppendGraph, 2>, kGraphRows + 1> append_graphs;
   native::DeviceBuffer cos_table, sin_table;
   native::DeviceBuffer ids, overrides, x, norm, branch, q, k, v, gate,
       attention, mlp_gate, mlp_up;
   native::DeviceBuffer kept, head_in, head_norm, head_out, head_ids;
   w4a8::Workspace int8_input;
   bool uniform_q4 = false;  // All target matrices passed the device scan.
+  bool w4a8_mixed = false;  // Mixed Q4_K/Q6_K target on the W4A8 route.
   native::DeviceBuffer q8k_input;  // emulate_q8k_activations only
   // Fast prefill (options.prefill == kFast only): its plan, scratch and
   // hipBLASLt route, and whether the chunk being computed takes it.
@@ -106,6 +155,14 @@ struct GgufEngine::Impl {
   std::size_t CacheRowBytes(std::size_t layer) const {
     return Packed(layer) ? plan::kGlobalKvRowBytes
                          : KW() * (options.kv_fp32 ? 4 : 2);
+  }
+  // Phase A: the positions this layer's K/V cache holds. A sliding layer
+  // keeps a ring of plan::SwaRingCapacity(context, window) positions (the
+  // kernels wrap positions into it); a global layer keeps the whole
+  // context.
+  std::size_t LayerCapacity(std::size_t layer) const {
+    return t.Sliding(layer) ? plan::SwaRingCapacity(context, t.window)
+                            : context;
   }
   std::size_t KeepCapacity() const {
     return options.keep_all_rows ? std::max(context, plan::kKeepRows)
@@ -146,16 +203,25 @@ struct GgufEngine::Impl {
         plan::PlanMemory(t, files.weight_bytes, context, options.kv_fp32,
                          options.keep_all_rows, options.q4_kv);
     const bool check_uniform = w4a8::IsUniformCandidate(files);
+    const bool mixed_candidate =
+        options.w4a8 && w4a8::IsW4A8MixedCandidate(files);
+    // Phase 9B: fast prefill without --muse-w4a8 takes the coalesced Q4_K
+    // tile: the fast chunk dequantizes it to BF16 and the exact route
+    // projects it losslessly (w4a8::CoalescedMatmul); no INT8 activations.
+    const bool coalesced_candidate =
+        !options.w4a8 && options.prefill == PrefillRoute::kFast &&
+        w4a8::IsW4A8MixedCandidate(files);
     if (options.w4a8) {
-      if (options.prefill == PrefillRoute::kFast ||
-          options.emulate_q8k_activations)
+      // Phase B: the fast route pairs with W4A8 -- a fast chunk dequantizes
+      // the W4A8 tiles to BF16 (prefill_fast.hpp). The Q8_K activation
+      // emulation stays for the exact route only.
+      if (options.emulate_q8k_activations)
         throw std::invalid_argument(
-            "Muse-Glimmer W4A8 cannot combine with fast prefill or Q8_K "
-            "emulation");
-      if (!check_uniform)
+            "Muse-Glimmer W4A8 cannot combine with Q8_K emulation");
+      if (!check_uniform && !mixed_candidate)
         throw std::invalid_argument(
             "Muse-Glimmer W4A8 requires a complete 1.5 target with all "
-            "matrices in Q4_K");
+            "matrices in Q4_K or Q4_K/Q6_K");
       report.claim.activations += w4a8::Workspace::kBytes;
     }
     if (options.prefill == PrefillRoute::kFast) {
@@ -192,7 +258,7 @@ struct GgufEngine::Impl {
           if (!IsVectorRole(weight.role))
             matrices.push_back(model->Get(weight.role, weight.layer));
         uniform_q4 = w4a8::HasUniformGroups(matrices, stream);
-        if (!uniform_q4 && options.w4a8)
+        if (!uniform_q4 && options.w4a8 && !mixed_candidate)
           throw std::invalid_argument(
               "Muse-Glimmer W4A8 requires finite uniform Q4_K groups");
         Log(uniform_q4 ? "Muse-Glimmer GGUF: verified uniform 1.5 Q4_K groups"
@@ -200,21 +266,51 @@ struct GgufEngine::Impl {
       }
       // Fast prefill dequantizes the original GGUF. Leave its weights and
       // the diagnostic wide-only controls in the original layout.
-      if (options.w4a8 ||
-          (uniform_q4 && options.prefill == PrefillRoute::kExact &&
-           options.narrow_rows && !options.emulate_q8k_activations)) {
+      if (options.w4a8 && uniform_q4) {
         const auto start = std::chrono::steady_clock::now();
-        model->RepackLayers(
-            options.w4a8 ? GgufLayout::kW4A8 : GgufLayout::kCompact, stream);
+        model->RepackLayers(GgufLayout::kW4A8, stream);
         const double seconds = std::chrono::duration<double>(
                                    std::chrono::steady_clock::now() - start)
                                    .count();
-        if (options.w4a8)
-          int8_input.Allocate(stream);
+        int8_input.Allocate(stream);
         Log(std::string("Muse-Glimmer GGUF: ") +
-            (options.w4a8 ? "W4A8 enabled for target projections and head, "
-                          : "compact FP32 path, ") +
+            "W4A8 enabled for target projections and head, "
             "layer matrices repacked in " + std::to_string(seconds) + " s");
+      } else if (options.w4a8 && mixed_candidate) {
+        w4a8_mixed = true;
+        const auto start = std::chrono::steady_clock::now();
+        model->RepackLayers(GgufLayout::kW4A8Mixed, stream);
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+        int8_input.Allocate(stream);
+        Log(std::string("Muse-Glimmer GGUF: ") +
+            "W4A8 enabled for Q4_K layer matrices (mixed Q4_K/Q6_K) in " +
+            std::to_string(seconds) + " s");
+      } else if (coalesced_candidate) {
+        // Phase 9B: fast prefill without --muse-w4a8. The Q4_K layer
+        // matrices take the coalesced tile (the W4A8Mixed tiling), so the
+        // fast chunk dequantizes them through DequantW4A8MixedToBf16Kernel
+        // and the exact route projects them losslessly through
+        // w4a8::CoalescedMatmul. No INT8 activation workspace.
+        const auto start = std::chrono::steady_clock::now();
+        model->RepackLayers(GgufLayout::kCoalescedQ4K, stream);
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+        Log(std::string("Muse-Glimmer GGUF: ") +
+            "coalesced Q4_K tiles for fast prefill and lossless " 
+            "FP32 projection in " + std::to_string(seconds) + " s");
+      } else if (uniform_q4 && options.prefill == PrefillRoute::kExact &&
+                 options.narrow_rows && !options.emulate_q8k_activations) {
+        const auto start = std::chrono::steady_clock::now();
+        model->RepackLayers(GgufLayout::kCompact, stream);
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+        Log(std::string("Muse-Glimmer GGUF: ") +
+            "compact FP32 path, layer matrices repacked in " +
+            std::to_string(seconds) + " s");
       }
       report.resident_weight_bytes = model->ResidentBytes();
       report.load_seconds = model->upload_seconds();
@@ -224,15 +320,47 @@ struct GgufEngine::Impl {
       keys.resize(t.layers);
       values.resize(t.layers);
       for (std::size_t l = 0; l < t.layers; ++l) {
-        const auto cache_bytes = context * CacheRowBytes(l);
+        // Phase A: sliding layers allocate the ring, global layers the
+        // whole context.
+        const auto cache_bytes = LayerCapacity(l) * CacheRowBytes(l);
         keys[l].Resize(cache_bytes);
         values[l].Resize(cache_bytes);
+      }
+      // Phase 15A: the exact split-K scratch serves the 16:1 GQA decode
+      // (rows <= 5) and the rows 6..16 verification flash kernels of both
+      // the global Q4 KV and the SWA FP16 layers, so it is allocated
+      // unconditionally: one partial (m, sum, acc[128]) per (row, head,
+      // split of up to 32) over kGraphRows rows.
+      global_split_scratch.Resize(kGraphRows * 32 * 32 * 130 * sizeof(float));
+      if (options.q4_kv) {
+        // Phase 5: exact min/max bounds per 64-token block of every global
+        // layer (plan::kGlobalBlockBoundBytes each; ~16 MB per layer and
+        // ~218 MB over the 13 layers at the 1M context) plus the shared
+        // block-selection scratch. PlanMemory counts the bound bytes into
+        // kv_cache (q4_kv); the buffers themselves sit next to the caches.
+        key_bounds.resize(t.layers);
+        const auto bound_blocks = plan::GlobalBlockCount(context);
+        std::size_t bound_bytes = 0;
+        for (std::size_t l = 0; l < t.layers; ++l) {
+          if (Packed(l)) {
+            key_bounds[l].Resize(bound_blocks * plan::kGlobalBlockBoundBytes);
+            bound_bytes += key_bounds[l].size();
+          }
+        }
+        sparse_blocks.Resize(5 * 32 * 152 * sizeof(unsigned));
+        Log("Muse-Glimmer GGUF: block-sparse global key bounds " +
+            std::to_string(bound_bytes) + " bytes, selection scratch " +
+            std::to_string(5 * 32 * 152 * sizeof(unsigned)) + " bytes, split-K "
+            "scratch " +
+            std::to_string(kGraphRows * 32 * 32 * 130 * sizeof(float)) +
+            " bytes");
       }
       std::vector<float> cosines, sines;
       plan::RopeTables(theta != 0.F ? theta : t.rope_theta, t.head_dim, context,
                        cosines, sines);
       cos_table.Upload(std::as_bytes(std::span(cosines)));
       sin_table.Upload(std::as_bytes(std::span(sines)));
+      graph_start.Resize(sizeof(std::size_t));
       Reserve();
       Check(hipMemGetInfo(&report.device_free_after, &report.device_total),
             "query Muse-Glimmer device memory");
@@ -247,6 +375,12 @@ struct GgufEngine::Impl {
   ~Impl() { Release(); }
 
   void Release() noexcept {
+    for (auto& row : append_graphs)
+      for (auto& graph : row)
+        if (graph.exec) {
+          (void)hipGraphExecDestroy(graph.exec);
+          graph.exec = nullptr;
+        }
     if (stream) {
       (void)hipStreamSynchronize(stream);
       (void)hipStreamDestroy(stream);
@@ -294,10 +428,10 @@ struct GgufEngine::Impl {
     Check(hipEventRecord(Event(at + 1), stream), "record Muse-Glimmer event");
     spans.push_back({at, attention});
   }
-  RoundProfile::Clock::time_point ForwardStart() {
+  RoundProfile::Clock::time_point ForwardStart(bool record_spans = true) {
     Sync();
     spans.clear();
-    spans_on = true;
+    spans_on = record_spans;
     return RoundProfile::Clock::now();
   }
   void ForwardEnd(RoundProfile::Clock::time_point start, std::size_t rows) {
@@ -376,6 +510,16 @@ struct GgufEngine::Impl {
       fast->Project(w, in, out, rows, stream, profiler);
       return;
     }
+    // Phase 9B: a coalesced Q4_K tile never reaches the canonical reader.
+    if (w.layout == GgufLayout::kCoalescedQ4K) {
+      w4a8::CoalescedMatmul(w, in, out, rows, stream);
+      return;
+    }
+    // Phase 14A: a coalesced Q6_K tile never reaches the canonical reader.
+    if (w.layout == GgufLayout::kCoalescedQ6K) {
+      w4a8::CoalescedQ6KMatmul(w, in, out, rows, stream);
+      return;
+    }
     // Mixed-quant models can use several widths in a single verify pass.
     if (spans_on)
       options.profile->AddWidth(plan::LaunchWidth(rows, options.gemv_decode,
@@ -406,21 +550,69 @@ struct GgufEngine::Impl {
     });
   }
 
-  // In W4A8 mode the norm stage produces the shared packed input directly.
+  // In W4A8 mode the norm stage produces the shared packed input directly --
+  // except in a fast chunk, whose products read FP32 rows (Phase B). The
+  // mixed route keeps the Q6_K matrices canonical (e.g. the output head):
+  // they read the FP32 rows, so also_fp32 runs the plain norm alongside the
+  // pack whenever any projection of this boundary consumes kCanonical.
   void InputNorm(const float* input, const float* weight, float* normalized,
-                 std::size_t rows, GgufLayout layout) {
-    if (options.w4a8)
+                 std::size_t rows, GgufLayout layout, bool also_fp32 = false) {
+    if (options.w4a8 && !fast_chunk &&
+        (layout == GgufLayout::kW4A8 || layout == GgufLayout::kW4A8Mixed)) {
       int8_input.Prepare(input, rows, H(), stream, weight, t.rms_eps, layout);
-    else
+      if (also_fp32)
+        gguf_ops::RmsNorm(input, weight, normalized, rows, H(), t.rms_eps,
+                          stream);
+    } else {
       gguf_ops::RmsNorm(input, weight, normalized, rows, H(), t.rms_eps,
                         stream);
+    }
+  }
+
+  // Phase 15B: true when a norm boundary can run through the fused
+  // PostNormAddRmsNorm kernels; the INT8 pack route needs the separate
+  // norm stage that feeds int8_input.Prepare (Phase B fast chunks read
+  // the FP32 rows, so they fuse like the canonical route).
+  bool CanFuseInputNorm(GgufLayout layout) const {
+    return !(options.w4a8 && !fast_chunk &&
+             (layout == GgufLayout::kW4A8 || layout == GgufLayout::kW4A8Mixed));
   }
 
   // A projection timed as its matrix kind (the stage timers only).
   void ProjectAs(S stage, const GgufDeviceTensor& w, const float* in,
                  float* out, std::size_t rows, std::size_t padded_rows) {
     auto timed = profiler.Time(stage);
-    if (options.w4a8) {
+    // Phase B: a fast chunk reads the W4A8-repacked tiles through the fast
+    // route (DequantW4A8ToBf16) like every other matrix; the W4A8 kernels
+    // below serve the exact route's short appends only.
+    if (fast_chunk) {
+      fast->Project(w, in, out, rows, stream, profiler);
+      return;
+    }
+    // Phase 9B: the coalesced Q4_K tile (fast prefill without --muse-w4a8)
+    // reads the FP32 rows losslessly: the GEMV for one row, the FP16 WMMA
+    // panel above. The norms and elementwise stages already produced the
+    // FP32 inputs (fast_chunk / canonical norms).
+    if (w.layout == GgufLayout::kCoalescedQ4K) {
+      if (spans_on)
+        options.profile->AddWidth(plan::LaunchWidth(rows, true, true, w.type));
+      Timed(false, [&] {
+        w4a8::CoalescedMatmul(w, in, out, rows, stream);
+      });
+      return;
+    }
+    // Phase 14A: the coalesced Q6_K tile reads the FP32 rows losslessly:
+    // the FP32 GEMV for one row, the FP16 WMMA panel for the rest.
+    if (w.layout == GgufLayout::kCoalescedQ6K) {
+      if (spans_on)
+        options.profile->AddWidth(plan::LaunchWidth(rows, true, true, w.type));
+      Timed(false, [&] {
+        w4a8::CoalescedQ6KMatmul(w, in, out, rows, stream);
+      });
+      return;
+    }
+    if (options.w4a8 && (w.layout == GgufLayout::kW4A8 ||
+                         w.layout == GgufLayout::kW4A8Mixed)) {
       // Q/K/V/gate and FFN gate/up consume the preceding InputNorm.
       // Only attention output and FFN down have independent inputs.
       if (spans_on)
@@ -468,8 +660,15 @@ struct GgufEngine::Impl {
     return true;
   }
 
+  // Phase 13B-2: `d_start` (a device size_t holding the round's first
+  // position) selects the *FromPtr kernels whose captured graph nodes need
+  // no parameter updates; nullptr keeps the host-scalar launches. The
+  // graph route only reaches the paired and Packed branches below.
   void Layer(std::size_t l, const plan::Chunk& c, float* tap = nullptr,
-             std::size_t tap_stride = 0) {
+             std::size_t tap_stride = 0,
+             const std::size_t* d_start = nullptr,
+             bool skip_attn_norm = false,
+             const float* next_attn_norm = nullptr) {
     const auto L = static_cast<int>(l);
     const auto& m = *model;
     const auto rows = c.rows;
@@ -479,10 +678,22 @@ struct GgufEngine::Impl {
     // muse-glimmer.cpp:91-139: attn_norm, q/k/v and the gate from the same
     // normed rows, RMS q/k norms with their weights, RoPE on sliding layers,
     // attention, sigmoid gate, output projection.
-    {
+    // Phase 15B: the previous layer's post-FFN kernel already wrote the
+    // fused attention-norm rows when skip_attn_norm is set.
+    if (!skip_attn_norm) {
       auto timed = profiler.Time(S::kNorms);
       InputNorm(F(x), m.Get(GgufRole::kAttnNorm, L).f32(), F(norm), rows,
-                m.Get(GgufRole::kAttnQ, L).layout);
+                m.Get(GgufRole::kAttnQ, L).layout,
+                m.Get(GgufRole::kAttnV, L).layout == GgufLayout::kCanonical ||
+                    // Phase 14A: the coalesced Q6_K V reads the FP32 rows.
+                    m.Get(GgufRole::kAttnV, L).layout ==
+                        GgufLayout::kCoalescedQ6K ||
+                    m.Get(GgufRole::kAttnQ, L).layout ==
+                        GgufLayout::kCanonical ||
+                    m.Get(GgufRole::kAttnK, L).layout ==
+                        GgufLayout::kCanonical ||
+                    m.Get(GgufRole::kAttnGate, L).layout ==
+                        GgufLayout::kCanonical);
     }
     if (!TryGroupedProjections(L, rows)) {
       ProjectAs(S::kProductQ, m.Get(GgufRole::kAttnQ, L), F(norm), F(q), rows,
@@ -496,16 +707,31 @@ struct GgufEngine::Impl {
     }
     const bool paired = t.head_dim == 128 && t.heads == 32 && t.kv_heads == 2 &&
                         !options.kv_fp32 && !Packed(l);
-    const bool tiled_keys = paired && !options.emulate_llama_cpu_attention &&
-                            context % gguf_ops::kTargetKeyTile == 0;
+    // Phase A: a sliding layer's cache is a ring of LayerCapacity(l)
+    // positions; a global layer keeps the linear whole-context layout (0).
+    const std::size_t kv_capacity = t.Sliding(l) ? LayerCapacity(l) : 0;
+    const bool tiled_keys =
+        paired && !options.emulate_llama_cpu_attention &&
+        LayerCapacity(l) % gguf_ops::kTargetKeyTile == 0;
     if (paired) {
       auto timed = profiler.Time(S::kNorms);
-      gguf_ops::PrepareHeads128(
-          F(q), F(k), F(v), m.Get(GgufRole::kAttnQNorm, L).f32(),
-          m.Get(GgufRole::kAttnKNorm, L).f32(), keys[l].data(),
-          values[l].data(), rows, c.start, eps,
-          t.UsesRope(l) ? F(cos_table) : nullptr,
-          t.UsesRope(l) ? F(sin_table) : nullptr, stream, tiled_keys);
+      if (d_start)
+        gguf_ops::PrepareHeads128FromPtr(
+            F(q), F(k), F(v), m.Get(GgufRole::kAttnQNorm, L).f32(),
+            m.Get(GgufRole::kAttnKNorm, L).f32(),
+            static_cast<__half*>(keys[l].data()),
+            static_cast<__half*>(values[l].data()), rows, d_start, eps,
+            t.UsesRope(l) ? F(cos_table) : nullptr,
+            t.UsesRope(l) ? F(sin_table) : nullptr, stream, tiled_keys,
+            kv_capacity);
+      else
+        gguf_ops::PrepareHeads128(
+            F(q), F(k), F(v), m.Get(GgufRole::kAttnQNorm, L).f32(),
+            m.Get(GgufRole::kAttnKNorm, L).f32(), keys[l].data(),
+            values[l].data(), rows, c.start, eps,
+            t.UsesRope(l) ? F(cos_table) : nullptr,
+            t.UsesRope(l) ? F(sin_table) : nullptr, stream, tiled_keys,
+            kv_capacity);
     } else {
       {
         auto timed = profiler.Time(S::kNorms);
@@ -521,61 +747,95 @@ struct GgufEngine::Impl {
       }
       {
         auto timed = profiler.Time(S::kKvWrite);
-        if (Packed(l))
-          gguf_ops::WriteGlobalKv(F(k), F(v), keys[l].data(), values[l].data(),
-                                  rows, c.start, stream);
-        else
+        if (Packed(l)) {
+          if (d_start)
+            gguf_ops::WriteGlobalKvFromPtr(
+                F(k), F(v), keys[l].data(), values[l].data(), rows, d_start,
+                stream, key_bounds[l].data());
+          else
+            gguf_ops::WriteGlobalKv(F(k), F(v), keys[l].data(),
+                                    values[l].data(), rows, c.start, stream,
+                                    key_bounds[l].data(), c.start + rows);
+        } else
           gguf_ops::WriteKv(F(k), F(v), keys[l].data(), values[l].data(), rows,
-                            KW(), c.start, options.kv_fp32, stream);
+                            KW(), c.start, options.kv_fp32, stream, false,
+                            kv_capacity);
       }
     }
     {
       auto timed = profiler.Time(S::kAttention);
       if (Packed(l))
         Timed(true, [&] {
-          gguf_ops::GlobalKvAttention(F(q), keys[l].data(), values[l].data(),
-                                      F(attention), rows, c.start, scale,
-                                      stream);
+          if (d_start)
+            gguf_ops::GlobalKvAttentionFromPtr(
+                F(q), keys[l].data(), values[l].data(), F(attention), rows,
+                d_start, scale, stream, global_split_scratch.data());
+          else
+            gguf_ops::GlobalKvAttention(
+                F(q), keys[l].data(), values[l].data(), F(attention), rows,
+                c.start, scale, stream, key_bounds[l].data(),
+                static_cast<unsigned*>(sparse_blocks.data()),
+                global_split_scratch.data());
         });
       else if (tiled_keys)
         Timed(true, [&] {
-          gguf_ops::TiledAttention128(
-              F(q), keys[l].data(), values[l].data(), F(attention), rows,
-              c.start, t.Sliding(l) ? t.window : 0, scale, stream);
+          if (d_start)
+            gguf_ops::TiledAttention128TargetFromPtr(
+                F(q), keys[l].data(), values[l].data(), F(attention), rows,
+                d_start, t.Sliding(l) ? t.window : 0, scale, stream,
+                kv_capacity, global_split_scratch.data());
+          else
+            gguf_ops::TiledAttention128(
+                F(q), keys[l].data(), values[l].data(), F(attention), rows,
+                c.start, t.Sliding(l) ? t.window : 0, scale, stream,
+                std::nullopt, kv_capacity, global_split_scratch.data());
         });
       else if (options.emulate_llama_cpu_attention)
         gguf_ops::AttentionLlamaCpuF16(
             F(q), keys[l].data(), values[l].data(), F(attention), rows, c.start,
             t.heads, t.kv_heads, t.head_dim, t.Sliding(l) ? t.window : 0, scale,
-            stream);
+            stream, kv_capacity);
       else
         Timed(true, [&] {
           gguf_ops::Attention(F(q), keys[l].data(), values[l].data(),
                               F(attention), rows, c.start, t.heads, t.kv_heads,
                               t.head_dim, t.Sliding(l) ? t.window : 0, scale,
-                              options.kv_fp32, stream);
+                              options.kv_fp32, stream, kv_capacity);
         });
     }
-    if (!options.w4a8) {
+    if (!options.w4a8 || fast_chunk ||
+        m.Get(GgufRole::kAttnOutput, L).layout == GgufLayout::kCanonical) {
       auto timed = profiler.Time(S::kElementwise);
       gguf_ops::SigmoidMul(F(attention), F(gate), rows * QW(), stream);
     }
     ProjectAs(S::kProductAttnOut, m.Get(GgufRole::kAttnOutput, L), F(attention),
               F(branch), rows, padded);
-    // :141-150 post-attention norm (eps 1e-8), residual add.
-    {
-      auto timed = profiler.Time(S::kNorms);
-      gguf_ops::PostNormAdd(F(branch), m.Get(GgufRole::kPostAttnNorm, L).f32(),
-                            F(x), rows, H(), post, stream);
-    }
-    // :153-170 ffn_norm, SwiGLU (down(silu(gate) * up)), post norm, add.
-    {
-      auto timed = profiler.Time(S::kNorms);
-      InputNorm(F(x), m.Get(GgufRole::kFfnNorm, L).f32(), F(norm), rows,
-                m.Get(GgufRole::kFfnGate, L).layout);
-    }
+    // :141-150 post-attention norm (eps 1e-8), residual add. Phase 15B:
+    // when the FFN gate reads FP32 rows the add and the ffn_norm fuse
+    // into one launch (CanFuseInputNorm).
     const auto& ffn_gate = m.Get(GgufRole::kFfnGate, L);
     const auto& ffn_up = m.Get(GgufRole::kFfnUp, L);
+    const bool fuse_ffn = CanFuseInputNorm(ffn_gate.layout);
+    {
+      auto timed = profiler.Time(S::kNorms);
+      if (fuse_ffn)
+        gguf_ops::PostNormAddRmsNorm(
+            F(branch), m.Get(GgufRole::kPostAttnNorm, L).f32(), F(x),
+            m.Get(GgufRole::kFfnNorm, L).f32(), F(norm), rows, H(), post, eps,
+            stream);
+      else
+        gguf_ops::PostNormAdd(
+            F(branch), m.Get(GgufRole::kPostAttnNorm, L).f32(), F(x), rows,
+            H(), post, stream);
+    }
+    // :153-170 ffn_norm, SwiGLU (down(silu(gate) * up)), post norm, add.
+    if (!fuse_ffn) {
+      auto timed = profiler.Time(S::kNorms);
+      InputNorm(F(x), m.Get(GgufRole::kFfnNorm, L).f32(), F(norm), rows,
+                ffn_gate.layout,
+                ffn_gate.layout == GgufLayout::kCanonical ||
+                    ffn_up.layout == GgufLayout::kCanonical);
+    }
     // Compact weights exist only on the verified FP32 path. Keep the
     // individual products for per-stage timers and other launch widths.
     if (ffn_gate.layout == GgufLayout::kCompact && options.narrow_rows &&
@@ -594,7 +854,12 @@ struct GgufEngine::Impl {
       ProjectAs(S::kProductFfnGate, ffn_gate, F(norm), F(mlp_gate), rows,
                 padded);
       ProjectAs(S::kProductFfnUp, ffn_up, F(norm), F(mlp_up), rows, padded);
-      if (!options.w4a8) {
+      // Phase 14A: the coalesced Q6_K down projection reads the FP32
+      // elementwise product like the canonical route (only the INT8
+      // packing fuses the SwiGLU multiplication).
+      if (!options.w4a8 || fast_chunk ||
+          m.Get(GgufRole::kFfnDown, L).layout == GgufLayout::kCanonical ||
+          m.Get(GgufRole::kFfnDown, L).layout == GgufLayout::kCoalescedQ6K) {
         auto timed = profiler.Time(S::kElementwise);
         gguf_ops::SwiGlu(F(mlp_gate), F(mlp_up), rows * t.mlp, stream);
       }
@@ -603,8 +868,16 @@ struct GgufEngine::Impl {
               F(branch), rows, padded);
     {
       auto timed = profiler.Time(S::kNorms);
-      gguf_ops::PostNormAdd(F(branch), m.Get(GgufRole::kPostFfwNorm, L).f32(),
-                            F(x), rows, H(), post, stream, tap, tap_stride);
+      if (next_attn_norm)
+        // Phase 15B: the next layer's attention norm fuses into this add.
+        gguf_ops::PostNormAddRmsNorm(
+            F(branch), m.Get(GgufRole::kPostFfwNorm, L).f32(), F(x),
+            next_attn_norm, F(norm), rows, H(), post, eps, stream, tap,
+            tap_stride);
+      else
+        gguf_ops::PostNormAdd(
+            F(branch), m.Get(GgufRole::kPostFfwNorm, L).f32(), F(x), rows,
+            H(), post, stream, tap, tap_stride);
     }
   }
 
@@ -629,11 +902,40 @@ struct GgufEngine::Impl {
 
   void UploadIds(std::span<const std::int32_t> tokens) {
     std::vector<std::uint32_t> host(tokens.begin(), tokens.end());
-    ids.Resize(host.size() * 4);
-    // hipMemcpy orders after earlier work on this blocking stream.
-    Check(hipMemcpy(ids.data(), host.data(), host.size() * 4,
-                    hipMemcpyHostToDevice),
+    // Phase 13B-2: keep the ids allocation at least one chunk wide, so
+    // ids.data() is the constant pointer the captured graphs read: the
+    // buffer grows only and appends of at most kChunkRows ids never
+    // reallocate it.
+    const auto reserve = std::max<std::size_t>(host.size(), plan::kChunkRows);
+    if (ids.size() < reserve * 4)
+      ids.Resize(reserve * 4);
+    // The copy orders after earlier work on this stream; the pageable host
+    // staging completes before the call returns.
+    Check(hipMemcpyAsync(ids.data(), host.data(), host.size() * 4,
+                         hipMemcpyHostToDevice, stream),
           "upload Muse-Glimmer GGUF ids");
+  }
+
+  // Phase 13B-2: whether every layer of the model takes one of the captured
+  // graph's kernel routes: a sliding layer the paired tiled 128 path (ring
+  // capacity a key tile multiple and a window of 0 or at least 256 -- the
+  // regime TiledAttention128TargetFromPtr covers), a global layer packed
+  // Q4 without RoPE.
+  bool AppendGraphable() const {
+    for (std::size_t l = 0; l < t.layers; ++l) {
+      if (t.Sliding(l)) {
+        const bool paired = t.head_dim == 128 && t.heads == 32 &&
+                            t.kv_heads == 2 && !options.kv_fp32;
+        const bool tiled_keys =
+            paired && !options.emulate_llama_cpu_attention &&
+            LayerCapacity(l) % gguf_ops::kTargetKeyTile == 0;
+        if (!tiled_keys || (t.window && t.window < 256))
+          return false;
+      } else if (!Packed(l) || t.UsesRope(l)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // muse-glimmer.cpp:68-69: the dequantized embedding row, then the
@@ -681,9 +983,25 @@ struct GgufEngine::Impl {
       throw std::invalid_argument("Muse-Glimmer invalid device tap layout");
     if (!n)
       return;
+    // Phase 13B-2: the steady-state single-chunk append -- 1..16 rows at
+    // position >= 255, no overrides, no diagnostics, taps only on the
+    // device for every row -- runs as one captured HIP graph per (rows,
+    // device taps). The *FromPtr kernels read the round's first position
+    // from graph_start and the ids from the constant ids allocation, so
+    // replay after a fresh scalar upload needs no node updates. Every
+    // layer takes the paired tiled route (sliding) or the packed global
+    // route without RoPE, and length >= 255 keeps both in their
+    // steady-state regimes.
+    const bool graph_round =
+        n >= 1 && n <= kGraphRows && length >= 255 && chunks.size() == 1 &&
+        !chunks[0].fast && opts.overrides.empty() && !options.stage_timers &&
+        !options.emulate_q8k_activations &&
+        !options.emulate_llama_cpu_attention && !options.keep_all_rows &&
+        (!opts.taps.Any() || (device && opts.taps.rows == TapRows::kAll)) &&
+        AppendGraphable();
     const bool profiled = Profiling();  // M4: the verify forward's time
     const auto profile_start =
-        profiled ? ForwardStart() : RoundProfile::Clock::time_point{};
+        profiled ? ForwardStart(!graph_round) : RoundProfile::Clock::time_point{};
     UploadIds(tokens);
     if (!opts.overrides.empty()) {
       std::vector<float> host(opts.overrides.size() * H());
@@ -712,49 +1030,140 @@ struct GgufEngine::Impl {
       throw std::logic_error("Muse-Glimmer GGUF: kept rows exceed capacity");
     if (fast && chunks.front().fast)
       fast->BeginAppend(stream);
-    for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
-      const auto& c = chunks[ci];
-      const bool last_chunk = ci + 1 == chunks.size();
-      fast_chunk = c.fast;
-      {
-        auto timed = profiler.Time(S::kEmbed);
-        Embed(c.begin, c.rows, F(x));
-        for (std::size_t j = 0; j < opts.overrides.size(); ++j) {
-          const auto index = opts.overrides[j].index;
-          if (index < c.begin || index >= c.begin + c.rows)
-            continue;
-          Check(hipMemcpyAsync(F(x, (index - c.begin) * H()),
-                               F(overrides, j * H()), H() * sizeof(float),
+    if (graph_round) {
+      // rows <= kGraphRows < kKeepRows and one chunk: keep is exactly the
+      // appended rows and the kept copy starts at row 0.
+      const std::size_t first_pos = length;
+      Check(hipMemcpyAsync(graph_start.data(), &first_pos, sizeof(first_pos),
+                           hipMemcpyHostToDevice, stream),
+            "upload Muse-Glimmer GGUF graph start");
+      auto& graph = append_graphs[n][device ? 1 : 0];
+      if (graph.exec &&
+          (graph.tap_ptr != device ||
+           graph.tap_mask != opts.taps.layer_mask ||
+           graph.ids_ptr != ids.data() || graph.tap_stride != stride)) {
+        (void)hipGraphExecDestroy(graph.exec);
+        graph.exec = nullptr;
+      }
+      if (!graph.exec) {
+        Check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+              "begin Muse-Glimmer GGUF graph capture");
+        CaptureGuard guard{stream};
+        const auto* d_start =
+            static_cast<const std::size_t*>(graph_start.data());
+        const auto& c = chunks[0];
+        {
+          auto timed = profiler.Time(S::kEmbed);
+          Embed(c.begin, c.rows, F(x));
+        }
+        std::size_t tap_index = 0;
+        bool skip_next_attn_norm = false;
+        for (std::size_t l = 0; l < t.layers; ++l) {
+          // Phase 15B: layer l's post-FFN add fuses with layer l+1's
+          // attention norm when a device tap (if any) is written by the
+          // kernel itself and the next layer reads FP32 rows.
+          const bool can_fuse_next =
+              l + 1 < t.layers && (!opts.taps.Wants(l) || device) &&
+              CanFuseInputNorm(
+                  model->Get(GgufRole::kAttnQ, static_cast<int>(l + 1)).layout);
+          const float* const next_norm =
+              can_fuse_next
+                  ? model->Get(GgufRole::kAttnNorm, static_cast<int>(l + 1))
+                        .f32()
+                  : nullptr;
+          if (device && opts.taps.Wants(l))
+            Layer(l, c, device + tap_index++ * H(), stride, d_start,
+                  skip_next_attn_norm, next_norm);
+          else
+            Layer(l, c, nullptr, 0, d_start, skip_next_attn_norm, next_norm);
+          skip_next_attn_norm = can_fuse_next;
+        }
+        {
+          auto timed = profiler.Time(S::kKeep);
+          Check(hipMemcpyAsync(F(kept), F(x), n * H() * sizeof(float),
                                hipMemcpyDeviceToDevice, stream),
-                "place Muse-Glimmer embedding override");
+                "keep Muse-Glimmer GGUF rows");
         }
-      }
-      std::size_t tap_index = 0;
-      for (std::size_t l = 0; l < t.layers; ++l) {
-        if (device && opts.taps.Wants(l)) {
-          // The post-FFN residual is already in registers. Store directly
-          // into the drafter's [row][tap][hidden] features.
-          Layer(l, c, device + c.begin * stride + tap_index++ * H(), stride);
-          continue;
+        hipGraph_t raw = nullptr;
+        Check(hipStreamEndCapture(stream, &raw),
+              "end Muse-Glimmer GGUF graph capture");
+        guard.active = false;
+        try {
+          Check(hipGraphInstantiateWithFlags(&graph.exec, raw, 0),
+                "instantiate Muse-Glimmer GGUF append graph");
+        } catch (...) {
+          (void)hipGraphDestroy(raw);
+          throw;
         }
-        Layer(l, c);
-        if (!opts.taps.Wants(l))
-          continue;
-        auto& out = taps->layers[tap_index++].values;
-        if (opts.taps.rows == TapRows::kAll)
-          Tap(out.data() + c.begin * H(), 0, c.rows);
-        else if (last_chunk)
-          Tap(out.data(), c.rows - 1, 1);
+        (void)hipGraphDestroy(raw);
+        graph.tap_ptr = device;
+        graph.tap_mask = opts.taps.layer_mask;
+        graph.ids_ptr = ids.data();
+        graph.tap_stride = stride;
       }
-      const auto from = std::max(c.begin, keep_begin);
-      const auto to = c.begin + c.rows;
-      if (from < to) {
-        auto timed = profiler.Time(S::kKeep);
-        Check(hipMemcpyAsync(F(kept, (from - keep_begin) * H()),
-                             F(x, (from - c.begin) * H()),
-                             (to - from) * H() * sizeof(float),
-                             hipMemcpyDeviceToDevice, stream),
-              "keep Muse-Glimmer GGUF rows");
+      Check(hipGraphLaunch(graph.exec, stream),
+            "launch Muse-Glimmer GGUF append graph");
+    } else {
+      for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+        const auto& c = chunks[ci];
+        const bool last_chunk = ci + 1 == chunks.size();
+        fast_chunk = c.fast;
+        {
+          auto timed = profiler.Time(S::kEmbed);
+          Embed(c.begin, c.rows, F(x));
+          for (std::size_t j = 0; j < opts.overrides.size(); ++j) {
+            const auto index = opts.overrides[j].index;
+            if (index < c.begin || index >= c.begin + c.rows)
+              continue;
+            Check(hipMemcpyAsync(F(x, (index - c.begin) * H()),
+                                 F(overrides, j * H()), H() * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "place Muse-Glimmer embedding override");
+          }
+        }
+        std::size_t tap_index = 0;
+        bool skip_next_attn_norm = false;
+        for (std::size_t l = 0; l < t.layers; ++l) {
+          // Phase 15B: layer l's post-FFN add fuses with layer l+1's
+          // attention norm when a device tap (if any) is written by the
+          // kernel itself and the next layer reads FP32 rows.
+          const bool can_fuse_next =
+              l + 1 < t.layers && (!opts.taps.Wants(l) || device) &&
+              CanFuseInputNorm(
+                  model->Get(GgufRole::kAttnQ, static_cast<int>(l + 1)).layout);
+          const float* const next_norm =
+              can_fuse_next
+                  ? model->Get(GgufRole::kAttnNorm, static_cast<int>(l + 1))
+                        .f32()
+                  : nullptr;
+          if (device && opts.taps.Wants(l)) {
+            // The post-FFN residual is already in registers. Store directly
+            // into the drafter's [row][tap][hidden] features.
+            Layer(l, c, device + c.begin * stride + tap_index++ * H(), stride,
+                  nullptr, skip_next_attn_norm, next_norm);
+            skip_next_attn_norm = can_fuse_next;
+            continue;
+          }
+          Layer(l, c, nullptr, 0, nullptr, skip_next_attn_norm, next_norm);
+          skip_next_attn_norm = can_fuse_next;
+          if (!opts.taps.Wants(l))
+            continue;
+          auto& out = taps->layers[tap_index++].values;
+          if (opts.taps.rows == TapRows::kAll)
+            Tap(out.data() + c.begin * H(), 0, c.rows);
+          else if (last_chunk)
+            Tap(out.data(), c.rows - 1, 1);
+        }
+        const auto from = std::max(c.begin, keep_begin);
+        const auto to = c.begin + c.rows;
+        if (from < to) {
+          auto timed = profiler.Time(S::kKeep);
+          Check(hipMemcpyAsync(F(kept, (from - keep_begin) * H()),
+                               F(x, (from - c.begin) * H()),
+                               (to - from) * H() * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream),
+                "keep Muse-Glimmer GGUF rows");
+        }
       }
     }
     fast_chunk = false;
@@ -806,6 +1215,20 @@ struct GgufEngine::Impl {
       rows_valid = false;
   }
 
+  // Phase A: whether Truncate(n) leaves the K/V caches coherent. The global
+  // layers are linear and keep every position they wrote; the sliding rings
+  // hold SwaRingCapacity positions, so the next overwrite of a slot a query
+  // at p reads reaches it only ring_cap positions later. A truncation to n
+  // is safe while length - n stays within the ring's slack over the window:
+  // the DFlash-2 block (1..16 rows) always fits, a deeper multi-turn
+  // rollback must replay from 0.
+  bool CanTruncate(std::size_t n) const {
+    if (n > length)
+      return false;
+    const std::size_t ring_cap = plan::SwaRingCapacity(context, t.window);
+    return length <= ring_cap || length - n <= ring_cap - t.window;
+  }
+
   // Final norm (muse-glimmer.cpp:180) and head (:185) into head_out.
   void RawHead(const float* residual, std::size_t rows) {
     const auto& out = model->Get(GgufRole::kOutput);
@@ -813,22 +1236,17 @@ struct GgufEngine::Impl {
               rows, out.layout);
     if (options.emulate_q8k_activations)
       gguf_ops::Q8KRoundTrip(F(head_norm), F(head_norm), rows, H(), stream);
-    if (options.w4a8) {
+    if (!fast_chunk && out.layout == GgufLayout::kCoalescedQ6K) {
+      // Phase 14A: the coalesced output head reads the FP32 norm rows.
+      w4a8::CoalescedQ6KMatmul(out, F(head_norm), F(head_out), rows, stream);
+      return;
+    }
+    if (options.w4a8 && (out.layout == GgufLayout::kW4A8 ||
+                         out.layout == GgufLayout::kW4A8Mixed)) {
       int8_input.Project(out, F(head_out), stream);
-    } else if (options.gemv_decode && rows == 1 &&
-               !(uniform_q4 && options.narrow_rows))
-      gguf_ops::Gemv(out.type, out.data, F(head_norm), F(head_out), out.rows,
-                     out.cols, stream);
-    else if (options.narrow_rows)  // M4: narrow verify head
-      gguf_ops::KQuantMatmul(
-          out.type, out.data, F(head_norm), F(head_out), out.rows, out.cols,
-          rows,
-          gguf_ops::MatmulRoute{options.gemv_decode, true, false, uniform_q4},
-          stream);
-    else
-      gguf_ops::KQuantMatmul(out.type, out.data, F(head_norm), F(head_out),
-                             out.rows, out.cols, plan::kHeadRows, false,
-                             stream);
+    } else {
+      Project(out, F(head_norm), F(head_out), rows, plan::PaddedRows(rows));
+    }
   }
 
   void Head(const float* residual, std::size_t rows) {
@@ -984,7 +1402,10 @@ struct GgufEngine::Impl {
         Check(hipMemcpy(head_norm.data(), rows.data() + first * H(),
                         n * H() * sizeof(float), hipMemcpyHostToDevice),
               "upload Muse-Glimmer HeadArgmax rows");
-        if (options.narrow_rows)  // M4: GEMV or narrow head
+        if (out.layout == GgufLayout::kCoalescedQ6K)
+          // Phase 14A: the coalesced head reads the FP32 rows.
+          w4a8::CoalescedQ6KMatmul(out, F(head_norm), F(head_out), n, stream);
+        else if (options.narrow_rows)  // M4: GEMV or narrow head
           gguf_ops::KQuantMatmul(
               out.type, out.data, F(head_norm), F(head_out), out.rows, out.cols,
               n, gguf_ops::MatmulRoute{true, true, false, uniform_q4}, stream);
@@ -1037,6 +1458,9 @@ void GgufEngine::Append(std::span<const std::int32_t> ids,
 void GgufEngine::Truncate(std::size_t n) {
   impl_->Truncate(n);
 }
+bool GgufEngine::CanTruncate(std::size_t n) const {
+  return impl_->CanTruncate(n);
+}
 std::vector<float> GgufEngine::ReplayLayer(std::size_t layer,
                                            std::span<const float> input,
                                            std::size_t rows) {
@@ -1061,6 +1485,10 @@ std::size_t GgufEngine::ContextLimit() const {
 }
 std::size_t GgufEngine::Length() const {
   return impl_->length;
+}
+bool GgufEngine::FastPrefillRows(std::size_t rows) const {
+  return impl_->options.prefill == PrefillRoute::kFast &&
+         rows >= impl_->options.fast_min_rows;
 }
 std::vector<float> GgufEngine::EmbedRows(std::span<const TokenId> ids) {
   return impl_->EmbedRows(ids, true);

@@ -28,8 +28,10 @@ std::uint64_t DrafterSource::WantedLayers() const {
 DeviceTapBuffer DrafterSource::BorrowPrefillTaps(Engine& engine,
                                                  std::size_t& rows) {
   // A pending speculative suffix owns the scratch until committed. For
-  // prefill, consume complete chunks immediately on the drafter stream.
-  if (held_rows_ || rows <= kHoldRows)
+  // prefill, consume complete chunks immediately on the drafter stream --
+  // unless the GGUF engine's fast prefill route will handle this chunk
+  // (clamping rows to kChunkRows=64 would defeat fast_min_rows=96).
+  if (held_rows_ || rows <= kHoldRows || engine.FastPrefillRows(rows))
     return {};
   const auto chunk = std::min(rows, gguf_plan::kChunkRows);
   auto buffer = drafter_->BorrowTaps(engine, chunk);

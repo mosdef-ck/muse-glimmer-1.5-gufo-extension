@@ -77,10 +77,13 @@ public:
 class DflashFiles;
 
 // The device drafter (package Q7, src/muse_glimmer/draft/hip/). Returns null
-// and sets *error when it cannot be built. Declared here so that the runner
-// and the speculation loop compile without HIP.
+// and sets *error when it cannot be built. `w4a8` mirrors the target engine's
+// W4A8 option (Phase 4): with it and the drafter's own verified uniform Q4_K
+// groups, the drafter repacks its eligible matrices for dynamic INT8
+// activations. Declared here so that the runner and the speculation loop
+// compile without HIP.
 std::unique_ptr<Drafter> CreateHipDrafter(const DflashFiles& files,
-                                          std::uint32_t context,
+                                          std::uint32_t context, bool w4a8,
                                           std::string* error);
 
 }  // namespace muse_glimmer
