@@ -11,6 +11,7 @@
 #include "gguf/components.hpp"
 #include "gguf/draft_options.hpp"
 #include "runner.hpp"
+#include "tool_dialect.hpp"
 
 namespace {
 bool ProbeGgufFile(const gufo::core::GgufReader& reader) {
@@ -20,6 +21,7 @@ bool ProbeGgufFile(const gufo::core::GgufReader& reader) {
 }  // namespace
 
 void muse_legacy_provider_register(gufo::ext::Registry& registry) {
+  muse_glimmer::RegisterMuseGlimmerToolDialect();
   registry.AddProvider(
       gufo::ext::generated::extension_muse_legacy::kProvider_muse_legacy);
   registry.AddTextProvider({
@@ -32,6 +34,7 @@ void muse_legacy_provider_register(gufo::ext::Registry& registry) {
 // The quantized model (release 0.3.0): its own entry, as every provider has
 // one; HIP only, like the other providers.
 void muse_legacy_gguf_provider_register(gufo::ext::Registry& registry) {
+  muse_glimmer::RegisterMuseGlimmerToolDialect();
   registry.AddProvider(gufo::ext::generated::extension_muse_legacy::
                            kProvider_muse_legacy_gguf);
   registry.AddTextProvider({

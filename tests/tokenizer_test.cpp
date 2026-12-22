@@ -221,6 +221,34 @@ int RunChat(const muse_glimmer::Tokenizer& tokenizer, const Json& root,
       {0, {}, ChatMessage::ImageDetail::kAuto});
   rejects(invalid, "image in an assistant turn");
   rejects(gufo::ext::ChatRequest{}, "empty chat");
+  if (v15) {
+    ChatMessage call_msg(ChatRole::kAssistant, "", {}, "Checking now.");
+    ChatMessage::ToolCall tc;
+    tc.id = "call_1";
+    tc.name = "lookup";
+    tc.arguments.push_back({"query", "hello world", true});
+    tc.arguments.push_back({"limit", "3", false});
+    call_msg.tool_calls.push_back(std::move(tc));
+    ChatMessage tool_msg(ChatRole::kTool, "result body", "lookup");
+    tool_msg.tool_call_id = "call_1";
+    auto tool_req = TextRequest(
+        {ChatMessage(ChatRole::kUser, "Search hello world"), call_msg,
+         tool_msg});
+    tool_req.tools.push_back(
+        {"lookup", "Find a fact",
+         R"({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]})",
+         ""});
+    const auto rendered =
+        tokenizer.RenderChat(tool_req, true, kDate, /*allow_tools=*/true);
+    Require(rendered.find("<atem:invoke name=\"lookup\">") != std::string::npos,
+            "1.5 tool_calls renders atem:invoke");
+    Require(rendered.find("<atem:parameter name=\"limit\">3</atem:parameter>") !=
+                std::string::npos,
+            "1.5 typed parameter renders cleanly");
+    Require(rendered.find("<tool_output name=\"lookup\">") != std::string::npos,
+            "1.5 tool output renders cleanly");
+    ++cases;
+  }
   Require(differing == differs.size(), "a known difference has no golden");
   std::cout << cases << " chat template cases passed";
   if (differing)

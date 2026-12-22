@@ -71,7 +71,7 @@ public:
   // empty means the local date, as HF's strftime_now would give.
   [[nodiscard]] std::string RenderChat(
       const gufo::ext::ChatRequest& request, bool add_generation_prompt = true,
-      std::string_view current_date = {}) const;
+      std::string_view current_date = {}, bool allow_tools = false) const;
 
 private:
   struct Impl;

@@ -30,6 +30,7 @@
 #include "runner_options.hpp"
 #include "session.hpp"
 #include "tokenizer.hpp"
+#include "tool_dialect.hpp"
 #include "vision/gguf_hook.hpp"
 
 namespace muse_glimmer {
@@ -261,6 +262,7 @@ std::uint64_t Digest(const std::vector<PromptRow>& rows) {
 struct RunnerSetup {
   std::string model_id;
   bool muse15 = false;
+  bool tools_enabled = false;
   std::string state_abi;
   std::size_t vocabulary = 0;  // engine vocabulary rows
   std::vector<std::int32_t> stop_ids;
@@ -345,6 +347,11 @@ public:
   std::vector<e::TextExecutionPlan> SupportedPlans() const override {
     return {{e::TextExecutionPlanKind::kSerial, 1}};
   }
+  std::string ToolDialectId() const override {
+    if (setup_.tools_enabled)
+      return std::string(kAtemToolDialectId);
+    return e::HipTextModelRunner::ToolDialectId();
+  }
   std::shared_ptr<const s::ConstraintVocabulary> BuildConstraintVocabulary()
       const override {
     return std::make_shared<s::ConstraintVocabulary>(
@@ -391,7 +398,9 @@ public:
         throw std::invalid_argument(
             "Muse-Glimmer image prompts are prepared through PreparePrompt");
     return Fit(CheckedTokens(
-        tokenizer_->Encode(tokenizer_->RenderChat(request), false),
+        tokenizer_->Encode(
+            tokenizer_->RenderChat(request, true, {}, setup_.tools_enabled),
+            false),
         vocabulary_));
   }
   std::optional<e::TextPreparedPrompt> PreparePrompt(
@@ -410,8 +419,9 @@ public:
       throw std::invalid_argument(
           image_error_.empty() ? "Muse-Glimmer image input is not available"
                                : image_error_);
-    const auto rendered =
-        tokenizer_->Encode(tokenizer_->RenderChat(request), false);
+    const auto rendered = tokenizer_->Encode(
+        tokenizer_->RenderChat(request, true, {}, setup_.tools_enabled),
+        false);
     auto prompt = image_hook_->Prepare(request, rendered, context_);
     auto tokens = Fit(CheckedTokens(prompt.ids, vocabulary_));
     auto context = std::make_shared<ChatContext>();
@@ -430,7 +440,8 @@ public:
   }
   std::optional<std::string> RenderPrompt(
       const e::ChatRequest& request) const override {
-    return tokenizer_->RenderChat(request);
+    RefuseUnsupported(request);
+    return tokenizer_->RenderChat(request, true, {}, setup_.tools_enabled);
   }
   void SetPromptContext(
       e::TextRunnerState& state,
@@ -512,7 +523,8 @@ public:
     };
     if (state.slot.spec)
       state.slot.spec->Reset();  // a new prompt: no pending token survives
-    state.recipient = RecipientPrefix(setup_.muse15 && state.chat);
+    state.recipient = RecipientPrefix(setup_.muse15 && state.chat,
+                                      setup_.tools_enabled);
     const auto stats = state.slot.session.Prefill(request, cancelled);
     state.slot.prompt_tokens = prompt.size();
     // The public runner interface (TextPrefillStep, the usage block) has no
@@ -552,7 +564,7 @@ public:
     state.slot.session.Advance(static_cast<std::int32_t>(token), [&state] {
       return state.cancelled && state.cancelled();
     });
-    if (state.recipient.pending())
+    if (state.recipient.pending() || state.recipient.enabled())
       (void)state.recipient.Push(tokenizer_->Pieces().at(token));
   }
   std::string HeldText(const e::TextRunnerState& value,
@@ -600,14 +612,20 @@ private:
       throw std::invalid_argument(
           "Muse-Glimmer 1.5 does not support a reasoning token budget. "
           "Use reasoning_effort to set the reasoning level.");
-    if (!request.tools.empty())
-      throw std::invalid_argument(
-          "Muse-Glimmer does not support tool calling in this release");
-    for (const auto& message : request.messages)
-      if (!message.tool_calls.empty() || message.role == e::ChatRole::kTool)
-        throw std::invalid_argument(
-            "Muse-Glimmer does not support tool calls or tool messages in "
-            "this release");
+    if (!setup_.tools_enabled) {
+      const char* reason =
+          setup_.muse15
+              ? "Muse-Glimmer tool calling is disabled (--muse-tools=false)"
+              : "Muse-Glimmer does not support tool calling in this release";
+      if (!request.tools.empty() || !request.forced_tool_name.empty() ||
+          request.tool_choice == e::ChatRequest::ToolChoice::kRequired)
+        throw std::invalid_argument(reason);
+      for (const auto& message : request.messages)
+        if (!message.tool_calls.empty() ||
+            message.role == e::ChatRole::kTool ||
+            !message.tool_call_id.empty())
+          throw std::invalid_argument(reason);
+    }
   }
   std::vector<Token> Fit(std::vector<Token> tokens) const {
     if (tokens.empty() || tokens.size() > context_)
@@ -719,6 +737,11 @@ std::shared_ptr<e::TextModelRunner> CreateRunner(
     RunnerSetup setup;
     setup.max_context = kBF16MaxContext;
     setup.muse15 = files->config().text.IsV15();
+    const auto* muse_tools =
+        e::FindOption<bool>(options.provider_options, "--muse-tools");
+    if (!setup.muse15 && muse_tools && *muse_tools)
+      throw std::invalid_argument("--muse-tools requires Muse-Glimmer 1.5");
+    setup.tools_enabled = setup.muse15 && (!muse_tools || *muse_tools);
     setup.model_id = setup.muse15 ? "muse-glimmer-1.5-30b" : "muse-glimmer-30b";
     setup.state_abi = kStateAbi;
     setup.vocabulary = files->config().text.vocab;
@@ -772,6 +795,8 @@ std::shared_ptr<e::TextModelRunner> CreateGgufRunner(
         e::FindOption<bool>(options.provider_options, "--muse-w4a8");
     const auto* adaptive =
         e::FindOption<bool>(options.provider_options, "--muse-draft-adaptive");
+    const auto* muse_tools =
+        e::FindOption<bool>(options.provider_options, "--muse-tools");
     // Phase B: the fast prefill route reads appends of at least 96 rows
     // through BF16 hipBLASLt products (prefill_fast.hpp); with the BF16
     // output plans it is the GGUF engine's default. --muse-prefill exact
@@ -861,6 +886,9 @@ std::shared_ptr<e::TextModelRunner> CreateGgufRunner(
     setup.identity_bytes =
         static_cast<std::size_t>(components.model.tensor_bytes);
     setup.muse15 = components.model.context_length == gguf::kContext15;
+    if (!setup.muse15 && muse_tools && *muse_tools)
+      throw std::invalid_argument("--muse-tools requires Muse-Glimmer 1.5");
+    setup.tools_enabled = setup.muse15 && (!muse_tools || *muse_tools);
     if (setup.muse15)
       setup.identity_extra = "\nrelease=1.5";
     if (w4a8 && *w4a8)

@@ -108,6 +108,7 @@ gufo bench \
 | `--muse-prefill <fast\|exact>` | `fast` | `fast` dequantizes chunks of `>= 96` rows (up to `1024`) to BF16 and multiplies via `hipBLASLt`. `exact` uses per-row K-quant kernels. |
 | `--muse-draft-adaptive=<bool>` | `false` | Enables adaptive DFlash-2 proposal depth up to `--muse-draft-max` (`0..15`; `0` disables speculation). |
 | `--muse-w4a8` | off | Optional dynamic INT8 activation quantization on uniform `Q4_K` target matrices (leave off on mixed `Q4_K_M` to keep lossless `kCoalescedQ4K`/`kCoalescedQ6K`). |
+| `--muse-tools=<bool>` | `true` *(1.5)* | Enables native `<atem:invoke>` tool calling (`tools`, `tool_calls`, `role: "tool"`) on Muse-Glimmer 1.5. Pass `--muse-tools=false` to disable tool calling and restore strict rejection. |
 
 ### Thinking Modes (`reasoning_effort`)
 

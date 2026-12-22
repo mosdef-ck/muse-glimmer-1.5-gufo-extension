@@ -19,6 +19,7 @@
 #include "muse_glimmer/generation.hpp"
 #include "muse_glimmer/recipient.hpp"
 #include "muse_glimmer/runner_options.hpp"
+#include "muse_glimmer/tool_dialect.hpp"
 
 namespace {
 using namespace muse_glimmer;
@@ -466,6 +467,102 @@ void TestRecipientPrefix() {
   }
 }
 
+void TestRecipientPrefixTools() {
+  // Thought -> tool call closes reasoning cleanly and exposes <atem:...>
+  {
+    RecipientPrefix prefix(true, true);
+    std::string acc;
+    for (std::string_view p :
+         {" to=self<|message|>", "Thinking...", "<|eom|>",
+          "<|start|>assistant to=", "lookup<|message|>",
+          "<atem:function_calls>\n<atem:invoke name=\"lookup\">\n"
+          "<atem:parameter name=\"q\">hi</atem:parameter>\n</atem:invoke>\n"
+          "</atem:function_calls>"}) {
+      acc += prefix.Push(p);
+    }
+    acc += prefix.held();
+    Require(acc.starts_with(RecipientPrefix::kSelf),
+            "tools mode emits thought opener");
+    Require(acc.find(RecipientPrefix::kClose) != std::string::npos,
+            "tools mode closes thought before tool call");
+    Require(acc.find("to=lookup<|message|>") == std::string::npos,
+            "tools mode strips recipient header before tool block");
+    Require(acc.find("<atem:function_calls>") != std::string::npos,
+            "tools mode preserves atem block");
+  }
+  // Direct tool call -> parallel second tool call without thought
+  {
+    RecipientPrefix prefix(true, true);
+    std::string acc;
+    for (std::string_view p :
+         {" to=tool_a<|message|>",
+          "<atem:function_calls><atem:invoke name=\"tool_a\"></atem:invoke></atem:function_calls>",
+          "<|eom|><|start|>assistant to=tool_b<|message|>",
+          "<atem:function_calls><atem:invoke name=\"tool_b\"></atem:invoke></atem:function_calls>"}) {
+      acc += prefix.Push(p);
+    }
+    acc += prefix.held();
+    Require(acc.find("to=tool_a") == std::string::npos &&
+                acc.find("to=tool_b") == std::string::npos,
+            "parallel tool headers are stripped cleanly");
+    Require(acc.find("name=\"tool_a\"") != std::string::npos &&
+                acc.find("name=\"tool_b\"") != std::string::npos,
+            "both parallel atem calls are preserved");
+  }
+}
+
+void TestAtemToolScanner() {
+  using muse_glimmer::ScanAtemToolCalls;
+  const std::vector<std::string_view> markers{"<atem:function_calls>",
+                                              "<atem:invoke"};
+  {
+    const std::string_view text =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"read_file\">\n"
+        "<atem:parameter name=\"path\">/etc/hosts</atem:parameter>\n"
+        "<atem:parameter name=\"limit\">42</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"echo\">\n"
+        "<atem:parameter name=\"msg\">a &amp; b</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    ScanAtemToolCalls(text, markers, &calls, &spans, false);
+    Require(calls.size() == 2 && spans.size() == 2,
+            "two complete atem blocks scanned");
+    Require(calls[0].complete && calls[0].valid &&
+                calls[0].name == "read_file" && calls[0].arguments.size() == 2,
+            "first call parsed cleanly");
+    Require(calls[0].arguments[0].name == "path" &&
+                calls[0].arguments[0].value == "/etc/hosts" &&
+                calls[0].arguments[0].is_string,
+            "first argument verbatim");
+    Require(calls[0].arguments[1].name == "limit" &&
+                calls[0].arguments[1].value == "42" &&
+                calls[0].arguments[1].is_string,
+            "numeric scalar kept as raw string for host schema coercion");
+    Require(calls[1].complete && calls[1].valid && calls[1].name == "echo",
+            "second parallel call parsed cleanly");
+  }
+  {
+    const std::string_view partial_text =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"search\">\n"
+        "<atem:parameter name=\"q\">hello</atem:pa";
+    std::vector<gufo::ext::ScannedToolCall> calls;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    ScanAtemToolCalls(partial_text, markers, &calls, &spans, true);
+    Require(calls.size() == 1 && !calls[0].complete && calls[0].valid &&
+                calls[0].unfinished.has_value() &&
+                calls[0].unfinished->name == "q" &&
+                calls[0].unfinished->value == "hello",
+            "partial scanner holds partial closer suffix cleanly");
+  }
+}
+
 void TestOptions() {
   static_assert(kBF16MaxContext == 32768,
                 "the BF16 ceiling mirrors hip/upload_plan.hpp kMaxContext");
@@ -508,6 +605,8 @@ int main() {
     TestRows();
     TestSelection();
     TestRecipientPrefix();
+    TestRecipientPrefixTools();
+    TestAtemToolScanner();
     TestOptions();
   } catch (const std::exception& error) {
     std::cerr << "muse_glimmer.session FAILED: " << error.what() << "\n";

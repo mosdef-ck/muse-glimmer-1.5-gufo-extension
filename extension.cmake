@@ -247,6 +247,7 @@ endif()
 if(TARGET gufo_muse_legacy_hip)
   target_sources(gufo_muse_legacy_hip PRIVATE
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/runner.cpp"
+    "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/tool_dialect.cpp"
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/session.cpp"
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/generation.cpp"
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/engine_factory.cpp"
@@ -258,6 +259,7 @@ gufo_extension_target(
   NAME muse_glimmer_session_test
   SOURCES
     tests/session_test.cpp
+    "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/tool_dialect.cpp"
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/session.cpp"
     "${GUFO_EXTENSION_BUILD_ROOT}/src/muse_glimmer/generation.cpp"
     src/muse_glimmer/config.cpp

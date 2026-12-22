@@ -603,6 +603,21 @@
         "muse_legacy_gguf"
       ],
       "help": "Use DFlash-2 confidence to choose how many proposals to verify on 1.5 INT4. Other paths limit the next draft to twice the previous accepted count plus three. Both respect --muse-draft-max. Off by default."
+    },
+    {
+      "name": "--muse-tools",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "prompt",
+        "chat",
+        "bench"
+      ],
+      "providers": [
+        "muse_legacy",
+        "muse_legacy_gguf"
+      ],
+      "help": "Enable native <atem:invoke> tool calling on Muse-Glimmer 1.5 (--muse-tools=true|false; default: true on 1.5, unavailable on 1.0)."
     }
   ],
   "targets": {

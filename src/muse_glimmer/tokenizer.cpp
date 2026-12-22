@@ -108,14 +108,81 @@ Json Content(const gufo::ext::ChatMessage& message) {
     parts.push_back(TextPart(std::string_view(content).substr(at)));
   return parts;
 }
+Json ParseJsonOrString(std::string_view text) {
+  try {
+    return gufo::json::parse(text);
+  } catch (const std::exception&) {
+    return Json(std::string(text));
+  }
+}
+
+Json BuildTool(const gufo::ext::ChatTool& tool) {
+  if (!tool.definition_json.empty()) {
+    try {
+      auto parsed = gufo::json::parse(tool.definition_json);
+      if (parsed.is_object())
+        return parsed;
+    } catch (const std::exception&) {
+    }
+  }
+  Json fn = Json::object();
+  fn["name"] = tool.name;
+  fn["description"] = tool.description;
+  Json params = Json::object();
+  if (!tool.parameters_json.empty()) {
+    try {
+      auto parsed = gufo::json::parse(tool.parameters_json);
+      if (parsed.is_object())
+        params = std::move(parsed);
+    } catch (const std::exception&) {
+    }
+  }
+  fn["parameters"] = std::move(params);
+  Json item = Json::object();
+  item["type"] = "function";
+  item["function"] = std::move(fn);
+  return item;
+}
+
+Json BuildToolCall(const gufo::ext::ChatMessage::ToolCall& tc) {
+  Json args = Json::object();
+  if (!tc.arguments.empty()) {
+    for (const auto& arg : tc.arguments) {
+      if (arg.is_string) {
+        args[arg.name] = arg.value;
+      } else {
+        args[arg.name] = ParseJsonOrString(arg.value);
+      }
+    }
+  } else if (tc.partial_arguments && !tc.partial_arguments->empty()) {
+    try {
+      auto parsed = gufo::json::parse(*tc.partial_arguments);
+      if (parsed.is_object())
+        args = std::move(parsed);
+    } catch (const std::exception&) {
+    }
+  }
+  Json fn = Json::object();
+  fn["name"] = tc.name;
+  fn["arguments"] = std::move(args);
+  Json item = Json::object();
+  if (!tc.id.empty())
+    item["id"] = tc.id;
+  item["type"] = "function";
+  item["function"] = std::move(fn);
+  return item;
+}
+
 Json Context(const gufo::ext::ChatRequest& request, bool generation,
-             std::string_view date) {
+             std::string_view date, bool allow_tools) {
   if (request.messages.empty())
     throw std::invalid_argument("Muse-Glimmer chat has no messages");
-  if (!request.tools.empty() || !request.forced_tool_name.empty() ||
-      request.tool_choice == gufo::ext::ChatRequest::ToolChoice::kRequired)
+  if (!allow_tools &&
+      (!request.tools.empty() || !request.forced_tool_name.empty() ||
+       request.tool_choice == gufo::ext::ChatRequest::ToolChoice::kRequired)) {
     throw std::invalid_argument(
         "Muse-Glimmer 0.1.0 does not provide tool calling");
+  }
   Json context = Json::object();
   context["add_generation_prompt"] = generation;
   context["current_date"] = date.empty() ? LocalDate() : std::string(date);
@@ -129,12 +196,26 @@ Json Context(const gufo::ext::ChatRequest& request, bool generation,
                         effort == gufo::ReasoningEffort::kMax);
     context["reasoning_effort"] = std::string(xhigh ? "xhigh" : strength);
   }
+  const bool has_tool_history = std::any_of(
+      request.messages.begin(), request.messages.end(), [](const auto& m) {
+        return m.role == gufo::ext::ChatRole::kTool || !m.tool_calls.empty();
+      });
+  if (allow_tools && !request.tools.empty() &&
+      (request.tool_choice != gufo::ext::ChatRequest::ToolChoice::kNone ||
+       has_tool_history)) {
+    Json tools = Json::array();
+    for (const auto& tool : request.tools)
+      tools.push_back(BuildTool(tool));
+    context["tools"] = std::move(tools);
+  }
   Json messages = Json::array();
   for (const auto& message : request.messages) {
-    if (message.role == gufo::ext::ChatRole::kTool ||
-        !message.tool_calls.empty() || !message.tool_call_id.empty())
+    if (!allow_tools &&
+        (message.role == gufo::ext::ChatRole::kTool ||
+         !message.tool_calls.empty() || !message.tool_call_id.empty())) {
       throw std::invalid_argument(
           "Muse-Glimmer 0.1.0 does not provide tool calling");
+    }
     if (message.role == gufo::ext::ChatRole::kDeveloper)
       throw std::invalid_argument(
           "Muse-Glimmer's template has no developer role");
@@ -144,6 +225,18 @@ Json Context(const gufo::ext::ChatRequest& request, bool generation,
     Json item = Json::object();
     item["role"] = Role(message.role);
     item["content"] = Content(message);
+    if (allow_tools && message.role == gufo::ext::ChatRole::kTool) {
+      if (!message.name.empty())
+        item["name"] = message.name;
+      if (!message.tool_call_id.empty())
+        item["tool_call_id"] = message.tool_call_id;
+    }
+    if (allow_tools && !message.tool_calls.empty()) {
+      Json calls = Json::array();
+      for (const auto& tc : message.tool_calls)
+        calls.push_back(BuildToolCall(tc));
+      item["tool_calls"] = std::move(calls);
+    }
     if (request.reasoning.preserve_thinking != false &&
         message.role == gufo::ext::ChatRole::kAssistant &&
         !message.thought.empty())
@@ -247,8 +340,9 @@ std::string Tokenizer::RenderChatJson(std::string_view json) const {
 }
 std::string Tokenizer::RenderChat(const gufo::ext::ChatRequest& request,
                                   bool generation,
-                                  std::string_view current_date) const {
-  return RenderChatJson(Context(request, generation, current_date)
+                                  std::string_view current_date,
+                                  bool allow_tools) const {
+  return RenderChatJson(Context(request, generation, current_date, allow_tools)
                             .dump(Json::Numbers::kAsParsed));
 }
 }  // namespace muse_glimmer
