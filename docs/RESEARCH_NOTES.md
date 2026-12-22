@@ -106,3 +106,46 @@ If you are picking up optimization from `v0.7.0`, internalize these four facts b
    Moving `SelectToken` (`top_k=64`, `top_p=0.95`, temperature) onto the GPU instead of copying `13 MB` of `AllLogits` D2H (`16 x 202048 x 4 B`) every round is a clean, self-contained win.
 4. **Long-context (`64K–1M`) needle recall vs. sparse global attention (`Phase 5`) is still open:**
    `MUSE_GLOBAL_SPARSE` remains off by default because small `top-k` block budgets risk dropping isolated needles. Auditing `64K–512K` NIAH with higher block budgets (`128+` blocks) is the path to keeping `100K+` decode flat without sacrificing recall.
+
+---
+
+## 6. Model Learnings (Architecture, Numerics, Quants & DFlash-2 Mechanics)
+
+Every major optimization in this fork came directly from structural properties of **Muse-Glimmer 1.5 (30B)** and **DFlash-2**:
+
+### 6.1 Hybrid `3:1` SWA + NoPE Global Attention Geometry
+- **52 layers total** (`hidden = 6656`, `mlp = 19968`, `heads = 32`, `kv_heads = 2`, `head_dim = 128`, `vocab = 202048`):
+  - **39 Sliding-Window (SWA) layers** (`window = 2048`, `rope_theta = 500000`): Position $q$ only ever attends to keys $[q - 2047,\, q]$ (the query itself included).
+  - **13 Full Global NoPE layers** (`layers 3, 7, 11, ..., 51`, where `(layers - 1 - l) % 4 == 0`): **No RoPE / NoPE** (`layer_rope_theta[l] == 0`), attending over $[0,\, q]$.
+- **Optimization consequences:**
+  1. **Ring buffers (`Phase A`):** `39/52` target layers (`75%`) and all `5/5` DFlash-2 blocks use `2,112`-slot circular rings (`2048 + 64` rollback slack) instead of linear `1M` caches, cutting `1M` device allocation to **`25.07 GB`** (`4.665 GB` target KV + `43.25 MB` DFlash KV).
+  2. **Extreme `16:1` GQA (`32` Q heads / `2` KV heads):** Packing all `16` Q heads per KV head into one `16x16x16` WMMA tile (`FastGlobalFlashPrefill128`, `GqaGlobalAttention128<16>`) makes global attention compute-dense — *until* `rows = 6..16` verification blocks leave only `4` workgroups (`2` KV heads x `2` tile columns) across `40` CUs, directly motivating **`Phase 15A` (`Split-K = 8`)**.
+  3. **NoPE global layers:** Cached K vectors on global layers never undergo position rotation, making `64`-token chunk max-abs `key_bounds` (`Phase 5`) cheap and position-invariant on write.
+
+### 6.2 Numerical & Structural Contracts Inside the Graph
+- **RoPE precision at `1M`:** With `rope_theta = 500000`, `float` angle multiplication drifts at `pos ~ 1,000,000`. `RopeTables` must compute `p * pow(base, -2i / dim)` in **`double`** before casting `cos/sin` to `float`.
+- **Asymmetric epsilons & `(1 + w)` vs. `w` norms:**
+  - Decoder `input_layernorm` and `pre_feedforward_layernorm` use `eps = 1e-5`; `post_attention_layernorm` and `post_feedforward_layernorm` use **`eps = 1e-8`**; all four apply **`(1 + w)`**.
+  - The final head RMSNorm applies plain **`w`** (`eps = 1e-5`).
+  - Input token embeddings pass through a weightless RMSNorm (`eps = 1e-5`), whereas vision `masked_scatter` placeholder overrides already include `perception_emb_norm` and must bypass embedding normalization.
+- **Weightless QK norm + `attn_gate`:** Both $Q$ and $K$ pass through weightless per-head RMSNorm (`eps = 1e-5`) before RoPE ($Q$ is also multiplied by `qk_scale_factor`). Attention output is gated elementwise by `sigmoid(h * W_gate^T)` (`attn_gate`, `6656 x 4096`) prior to `o_proj`.
+- **Logit scale + softcap (`20.0`):** `output.weight` (`202048 x 6656`) logits are scaled by `0.19611613` and softcapped via `20 * tanh(x / 20)` before argmax/sampling (`SoftcapArgmaxRows` on-device greedy verification).
+- **`PostNormAdd` rounding boundary (`Phase 15B`):** Matching `__fmul_rn` rounding on `normed_branch * post_weight` and the `256`-thread `BlockSumDouble` reduction order enabled `PostNormAddRmsNorm` fusion with `0` ULP drift (`84/84` bit-exact).
+
+### 6.3 Weight Quant Mix (`Q4_K_M`) & Why `W4A8` Split Between Target and Drafter
+- **Target (`Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf`, `731` tensors, `16.92 GB`):** `365` `Q4_K` (`~12.9 GB`) + `53` `Q6_K` (`~4.0 GB` = `23.6%` of weights: `26x ffn_down`, `26x attn_v`, `1x output.weight` `1.10 GB`) + `313` `F32` vectors.
+- **Drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf`, `81` tensors, `1.56 GB`):** `35/35` block matrices are uniform **`Q4_0`**.
+- **Consequences:**
+  1. Ignoring `Q6_K` leaves almost a quarter of every decode pass unoptimized; in-place `kCoalescedQ6K` (`Phase 14A/14C`) recovered `187–226 GB/s` across `attn_v`, `ffn_down`, and `output.weight` with zero extra resident memory.
+  2. On mixed `Q4_K_M`, lossless `kCoalescedQ4K` + `kCoalescedQ6K` (FP32 activations -> FP16 WMMA) saturated the `212 GB/s` LPDDR5X bus without the needle/logit drift of dynamic INT8 activations (`kW4A8Mixed`).
+  3. On the drafter's `35/35` uniform `Q4_0` matrices, `kW4A8Q40` achieved `3–4.8x` speedups with zero target quality risk because the target verifies every drafted token.
+  4. Because undrafted decode reads `~15.8 GB` per token (`~8.79 tok/s` floor on a `212 GB/s` bus), `16`-row speculative verification amortizes weight bandwidth across up to `16` tokens per `~108–121 ms` forward.
+
+### 6.4 DFlash-2 Mechanics & Coupling
+- **Parallel non-autoregressive block diffusion:** Takes `1` anchor token + up to `15` `[MASK]` embeddings (`16` rows), injects residual taps from `5` target layers (`{1, 13, 25, 37, 49}`), and runs all `5` drafter blocks in parallel (`HipDrafter::BlockPass`, captured per width as a HIP graph).
+- **Two-tap causal temporal convolutions:** Each drafter block applies two learned per-16-channel `2`-tap causal filters across `[prev_row, curr_row]` inside the proposal block (pre-QKV / post-O, plus FFN pair), while the `16` rows attend non-causally over the `2,048`-slot SWA ring (`kv_heads = 8`, `4` Q heads/KV -> `FlashPrefillAttention128SplitK<4, true>` in `Phase 15C`).
+- **Bilinear `256`-dim codebook path selection:** Keeps the top-`16` logits per draft slot from the shared `output.weight` head and scores transitions sequentially from the anchor using a `256`-dim hidden projection and codebook dot products. Zero-copy sharing of target `embed_tokens`, `output.weight`, and the `64`-row device tap buffer avoids `>1.5 GB` duplicate weights and host transfers.
+
+### 6.5 Tokenizer & Reasoning Template (`1.5` Specifics)
+- **Shared opening header token:** Muse-Glimmer 1.5 uses the same opening header token for both its reasoning block and final answer block, so `--reasoning-budget` / token-counting early stops cannot reliably separate thinking from answering and must be replaced by template effort control (`reasoning_effort`: `low/minimal`=`8`, `medium`=`32`, `high`=`256`, `xhigh/max`/default=`512`).
+- **Large `202,048` vocabulary:** Makes the shared `1.10 GB` `Q6_K` `output.weight` head cost `~11.7 ms/round` (`verify head` + `propose head`) and `13 MB` of `AllLogits` D2H per `16`-row round, motivating `Phase 14C` `CoalescedQ6K` routing on `output.weight` and future GPU `top-k/top-p` sampling.
