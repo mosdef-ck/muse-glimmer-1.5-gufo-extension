@@ -1,6 +1,6 @@
 # Engineering & AI Handoff Document — Muse Glimmer 1.5 (`gfx1151` 1M + Speculative Decode)
 
-This document captures the full optimization journey, architectural invariants, measured benchmarks, pitfalls, and remaining optimization opportunities for this `muse_legacy` Gufo extension fork (`src/muse_glimmer/`). It is written so an engineer or AI agent can resume work immediately without re-discovering past findings.
+This document captures the full optimization journey, architectural invariants, measured benchmarks, pitfalls, and remaining optimization opportunities for this `muse_legacy` Gufo extension fork (`src/muse_glimmer/`). It is written so an engineer or AI agent can resume work immediately without re-discovering past findings. See also [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md) for the verbose developer journal covering hypotheses, false trails, and lessons learned.
 
 ---
 

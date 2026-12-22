@@ -169,6 +169,7 @@ Live HTTP `gufo serve` (uncached requests):
 - **Lint:** `./tools/dev/check.sh lint`
 - **GPU regression tests:** `tests/gpu_q4_kernels_test.cpp` (`--attention`, `--q4-kv`, `--w4a8`)
 - **Full engineering & AI handoff:** [`HANDOFF.md`](HANDOFF.md)
+- **Optimization research journal:** [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md)
 - **Additional docs:** [`docs/RUNNER.md`](docs/RUNNER.md), [`docs/DFLASH2.md`](docs/DFLASH2.md), [`docs/W4A8.md`](docs/W4A8.md), [`docs/STATUS.md`](docs/STATUS.md)
 
 ## License & Attribution
