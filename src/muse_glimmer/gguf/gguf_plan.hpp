@@ -145,7 +145,7 @@ constexpr std::size_t FirstKey(std::size_t position, std::size_t window) {
 // FirstKey(p, window)..p (at most `window` of them), and the slack keeps
 // those slots ahead of the next overwrite. Global layers (window 0) keep the
 // whole context.
-inline constexpr std::size_t kSwaRingSlack = 64;
+inline constexpr std::size_t kSwaRingSlack = 2048;
 
 inline constexpr std::size_t SwaRingCapacity(std::size_t context,
                                              std::size_t window) {

@@ -218,7 +218,7 @@ struct HipDrafter::Impl {
           "Muse-Glimmer DFlash drafter: window shorter than the block");
     capacity = context + c.block_size;
     // Phase 1: every DFlash-2 block slides, so the K/V of every block is a
-    // ring of gguf_plan::SwaRingCapacity positions -- 2112 rows at the
+    // ring of gguf_plan::SwaRingCapacity positions -- 4096 rows at the
     // released window of 2048, whatever the context -- and a position p is
     // stored at p % kv_capacity. The RoPE tables keep all capacity rows.
     kv_capacity = c.sliding_window

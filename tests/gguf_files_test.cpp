@@ -249,10 +249,10 @@ void Plan() {
              plan::FirstKey(5000, 2048) == 2953 && plan::FirstKey(9, 0) == 0,
          "sliding key range");
   // Phase A: the sliding-window ring capacity.
-  Expect(plan::kSwaRingSlack == 64, "the ring slack is 64");
-  Expect(plan::SwaRingCapacity(1048576, 2048) == 2112 &&
-             plan::SwaRingCapacity(8192, 2048) == 2112 &&
-             plan::SwaRingCapacity(4096, 2048) == 2112 &&
+  Expect(plan::kSwaRingSlack == 2048, "the ring slack is 2048");
+  Expect(plan::SwaRingCapacity(1048576, 2048) == 4096 &&
+             plan::SwaRingCapacity(8192, 2048) == 4096 &&
+             plan::SwaRingCapacity(4096, 2048) == 4096 &&
              plan::SwaRingCapacity(100, 2048) == 100 &&
              plan::SwaRingCapacity(4096, 0) == 4096,
          "the ring holds the window plus slack, never past the context");

@@ -56,12 +56,12 @@ int main(int argc, char** argv) {
     }
     // Phase 1: every DFlash-2 block slides (the released drafter window is
     // 2048), so the K/V of every block is a ring of SwaRingCapacity rows --
-    // 2112, the window plus slack rounded up to whole attention tiles -- and
+    // 4096, the window plus slack rounded up to whole attention tiles -- and
     // the claim no longer grows with the context. A drafter without a window
     // keeps the linear context + block layout.
     Require(released.sliding_window == 2048, "the released drafter slides");
     const std::size_t ring = gguf_plan::SwaRingCapacity(8192 + 16, 2048);
-    Require(ring == 2112, "the ring holds the window plus slack");
+    Require(ring == 4096, "the ring holds the window plus slack");
     DflashConfig linear = released;
     linear.sliding_window = 0;
     const auto f16 = draft_plan::PlanMemory(released, weights, 8192, false);
